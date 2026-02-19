@@ -3,6 +3,7 @@ import { app } from "/scripts/app.js";
 /* ────────────────────────────────────────────────────────────────────────
    LLM Chat Widget – interactive chat panel embedded in a ComfyUI node.
    Uses SSE streaming so tokens appear live and generation is cancellable.
+   Includes Kokoro TTS for speaking assistant responses aloud.
    ──────────────────────────────────────────────────────────────────────── */
 
 const CSS = `
@@ -39,6 +40,7 @@ const CSS = `
     line-height: 1.45;
     white-space: pre-wrap;
     word-break: break-word;
+    position: relative;
 }
 .llm-msg-user {
     align-self: flex-end;
@@ -64,6 +66,26 @@ const CSS = `
     color: #777;
     margin-top: 3px;
 }
+
+/* ── speak button on assistant bubbles ────────────────────────────────── */
+.llm-speak-btn {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    background: none;
+    border: none;
+    color: #777;
+    cursor: pointer;
+    font-size: 14px;
+    padding: 2px 4px;
+    border-radius: 4px;
+    opacity: 0;
+    transition: opacity 0.15s, color 0.15s, background 0.15s;
+    line-height: 1;
+}
+.llm-msg-assistant:hover .llm-speak-btn { opacity: 1; }
+.llm-speak-btn:hover { color: #5cb8ff; background: rgba(255,255,255,0.08); }
+.llm-speak-btn.speaking { opacity: 1; color: #ff8844; }
 
 /* ── typing indicator ─────────────────────────────────────────────────── */
 .llm-typing {
@@ -141,6 +163,7 @@ const CSS = `
     background: #16162a;
     border-top: 1px solid #333;
     flex-wrap: wrap;
+    align-items: center;
 }
 .llm-chat-toolbar button {
     background: #2a2a3e;
@@ -152,6 +175,25 @@ const CSS = `
     cursor: pointer;
 }
 .llm-chat-toolbar button:hover { background: #3a3a55; color: #ddd; }
+
+.llm-chat-toolbar select {
+    background: #2a2a3e;
+    color: #aaa;
+    border: 1px solid #444;
+    border-radius: 4px;
+    padding: 2px 4px;
+    font-size: 11px;
+    cursor: pointer;
+    outline: none;
+    max-width: 110px;
+}
+.llm-chat-toolbar select:hover { background: #3a3a55; color: #ddd; }
+
+.llm-chat-toolbar .llm-tts-label {
+    color: #666;
+    font-size: 10px;
+    margin-left: 4px;
+}
 `;
 
 // inject CSS once
@@ -168,6 +210,8 @@ function createChatWidget(node) {
     let messages = [];          // {role, content, meta?}
     let busy = false;
     let abortController = null; // for cancelling fetch
+    let currentAudio = null;    // currently playing Audio object
+    let currentSpeakBtn = null; // speak button that's currently active
 
     // ── DOM ──────────────────────────────────────────────────────────────
     const root = document.createElement("div");
@@ -203,8 +247,41 @@ function createChatWidget(node) {
     clearBtn.textContent = "Clear chat";
     const unloadBtn = document.createElement("button");
     unloadBtn.textContent = "Unload model";
+
+    // TTS voice selector
+    const ttsLabel = document.createElement("span");
+    ttsLabel.className = "llm-tts-label";
+    ttsLabel.textContent = "TTS:";
+
+    const voiceSelect = document.createElement("select");
+    voiceSelect.title = "TTS Voice";
+    // Populate with common voices, grouped by region
+    const voiceGroups = {
+        "American F": ["af_heart", "af_bella", "af_nicole", "af_nova", "af_sarah", "af_sky", "af_alloy", "af_aoede", "af_jessica", "af_kore", "af_river"],
+        "American M": ["am_adam", "am_echo", "am_eric", "am_liam", "am_michael", "am_onyx", "am_puck", "am_fenrir", "am_santa"],
+        "British F": ["bf_alice", "bf_emma", "bf_isabella", "bf_lily"],
+        "British M": ["bm_daniel", "bm_fable", "bm_george", "bm_lewis"],
+        "Japanese": ["jf_alpha", "jf_gongitsune", "jf_nezumi", "jf_tebukuro", "jm_kumo"],
+        "Chinese": ["zf_xiaobei", "zf_xiaoni", "zf_xiaoxiao", "zf_xiaoyi", "zm_yunjian", "zm_yunxi", "zm_yunxia", "zm_yunyang"],
+        "Other": ["ef_dora", "em_alex", "ff_siwis", "hf_alpha", "hf_beta", "hm_omega", "if_sara", "im_nicola", "pf_dora", "pm_alex"],
+    };
+    for (const [group, voices] of Object.entries(voiceGroups)) {
+        const optgroup = document.createElement("optgroup");
+        optgroup.label = group;
+        for (const v of voices) {
+            const opt = document.createElement("option");
+            opt.value = v;
+            opt.textContent = v;
+            if (v === "af_heart") opt.selected = true;
+            optgroup.appendChild(opt);
+        }
+        voiceSelect.appendChild(optgroup);
+    }
+
     toolbar.appendChild(clearBtn);
     toolbar.appendChild(unloadBtn);
+    toolbar.appendChild(ttsLabel);
+    toolbar.appendChild(voiceSelect);
 
     root.appendChild(msgArea);
     root.appendChild(inputArea);
@@ -217,17 +294,42 @@ function createChatWidget(node) {
         return w ? w.value : undefined;
     }
 
-    function scrollToBottom() {
-        requestAnimationFrame(() => {
-            msgArea.scrollTop = msgArea.scrollHeight;
-        });
+    /** Check if the user has scrolled near the bottom (within 60px). */
+    function isNearBottom() {
+        return msgArea.scrollHeight - msgArea.scrollTop - msgArea.clientHeight < 60;
     }
 
-    /** Create a bubble element and insert it before the typing indicator. */
-    function appendBubble(role, content, meta) {
+    /** Only auto-scroll if the user hasn't scrolled up to read history. */
+    function scrollToBottom(force) {
+        if (force || isNearBottom()) {
+            requestAnimationFrame(() => {
+                msgArea.scrollTop = msgArea.scrollHeight;
+            });
+        }
+    }
+
+    /** Create a bubble element and insert it before the typing indicator.
+     *  force=true scrolls even if user scrolled up. */
+    function appendBubble(role, content, meta, force) {
         const div = document.createElement("div");
         div.className = `llm-msg llm-msg-${role}`;
         div.textContent = content;
+
+        // Add speak button to assistant bubbles
+        if (role === "assistant") {
+            const speakBtn = document.createElement("button");
+            speakBtn.className = "llm-speak-btn";
+            speakBtn.innerHTML = "\u{1F50A}";  // speaker emoji
+            speakBtn.title = "Speak this message";
+            speakBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                // Get the text content (excluding meta line)
+                const textContent = div.childNodes[0]?.textContent || div.textContent;
+                speakText(textContent, speakBtn);
+            });
+            div.appendChild(speakBtn);
+        }
+
         if (meta) {
             const m = document.createElement("div");
             m.className = "llm-msg-meta";
@@ -235,7 +337,7 @@ function createChatWidget(node) {
             div.appendChild(m);
         }
         msgArea.insertBefore(div, typing);
-        scrollToBottom();
+        scrollToBottom(force);
         return div;
     }
 
@@ -262,15 +364,117 @@ function createChatWidget(node) {
         scrollToBottom();
     }
 
+    // ── TTS speak logic ─────────────────────────────────────────────────
+
+    function stopSpeaking() {
+        if (currentAudio) {
+            currentAudio.pause();
+            currentAudio = null;
+        }
+        if (currentSpeakBtn) {
+            currentSpeakBtn.classList.remove("speaking");
+            currentSpeakBtn.innerHTML = "\u{1F50A}";
+            currentSpeakBtn = null;
+        }
+    }
+
+    async function speakText(text, btn) {
+        // If already speaking from this button, stop
+        if (currentSpeakBtn === btn) {
+            stopSpeaking();
+            return;
+        }
+
+        // Stop any current playback
+        stopSpeaking();
+
+        if (!text || !text.trim()) return;
+
+        const voice = voiceSelect.value;
+
+        // Determine language code from voice prefix
+        let langCode = "en-us";
+        const prefix = voice.substring(0, 2);
+        const langMap = {
+            af: "en-us", am: "en-us",
+            bf: "en-gb", bm: "en-gb",
+            jf: "ja",    jm: "ja",
+            zf: "cmn",   zm: "cmn",
+            ef: "es",    em: "es",
+            ff: "fr-fr",
+            hf: "hi",    hm: "hi",
+            pf: "pt-br", pm: "pt-br",
+        };
+        // Special case: if_ and im_ are Italian
+        if (voice.startsWith("if_") || voice.startsWith("im_")) {
+            langCode = "it";
+        } else if (langMap[prefix]) {
+            langCode = langMap[prefix];
+        }
+
+        // Update UI
+        btn.classList.add("speaking");
+        btn.innerHTML = "\u23F9";  // stop symbol
+        currentSpeakBtn = btn;
+
+        try {
+            const resp = await fetch("/kokoro_tts/speak", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    text: text.trim(),
+                    voice: voice,
+                    language: langCode,
+                    speed: 1.0,
+                }),
+            });
+
+            if (!resp.ok) {
+                const err = await resp.json().catch(() => ({ error: "TTS failed" }));
+                throw new Error(err.error || `HTTP ${resp.status}`);
+            }
+
+            const blob = await resp.blob();
+            const url = URL.createObjectURL(blob);
+            const audio = new Audio(url);
+            currentAudio = audio;
+
+            audio.addEventListener("ended", () => {
+                URL.revokeObjectURL(url);
+                stopSpeaking();
+            });
+
+            audio.addEventListener("error", () => {
+                URL.revokeObjectURL(url);
+                stopSpeaking();
+            });
+
+            await audio.play();
+        } catch (err) {
+            console.error("[Kokoro-TTS]", err);
+            stopSpeaking();
+            // Show a brief error in the toolbar area
+            const origColor = ttsLabel.style.color;
+            ttsLabel.textContent = "TTS error!";
+            ttsLabel.style.color = "#f44";
+            setTimeout(() => {
+                ttsLabel.textContent = "TTS:";
+                ttsLabel.style.color = origColor;
+            }, 3000);
+        }
+    }
+
     // ── send / stop logic ───────────────────────────────────────────────
 
     function stopGeneration() {
-        // Tell the server to stop generating (cancel flag)
+        // Tell the server to stop generating (cancel flag).
+        // The server will send a "stopped" SSE event and close the stream,
+        // which ends the fetch naturally.  We keep abortController as a
+        // safety net — if the stream hasn't ended after 3s we force-close it.
         fetch("/llm_chat/stop", { method: "POST" }).catch(() => {});
-        // Also abort the client-side fetch
         if (abortController) {
-            abortController.abort();
-            abortController = null;
+            const ac = abortController;
+            setTimeout(() => { ac.abort(); }, 3000);
         }
     }
 
@@ -278,7 +482,7 @@ function createChatWidget(node) {
         const text = inputBox.value.trim();
         if (!text) return;
 
-        // If already generating → stop
+        // If already generating -> stop
         if (busy) {
             stopGeneration();
             return;
@@ -292,19 +496,19 @@ function createChatWidget(node) {
             const sys = getWidgetValue("system_prompt") || "";
             if (sys.trim()) {
                 messages.push({ role: "system", content: sys.trim() });
-                appendBubble("system", sys.trim());
+                appendBubble("system", sys.trim(), "", true);
             }
         }
 
         messages.push({ role: "user", content: text });
-        appendBubble("user", text);
+        appendBubble("user", text, "", true);
         inputBox.value = "";
         inputBox.style.height = "36px";
 
         setUIBusy(true);
 
         // Create a bubble for the assistant response that we'll stream into
-        const assistantBubble = appendBubble("assistant", "");
+        const assistantBubble = appendBubble("assistant", "", "", true);
         let fullText = "";
 
         abortController = new AbortController();
@@ -348,10 +552,23 @@ function createChatWidget(node) {
 
                     if (event.token) {
                         fullText += event.token;
-                        assistantBubble.textContent = fullText;
+                        // Update text content but preserve the speak button
+                        const speakBtn = assistantBubble.querySelector(".llm-speak-btn");
+                        assistantBubble.childNodes[0].textContent = fullText;
                         scrollToBottom();
                     } else if (event.error) {
                         throw new Error(event.error);
+                    } else if (event.stopped) {
+                        // Server confirmed generation was stopped
+                        if (fullText) {
+                            const metaEl = document.createElement("div");
+                            metaEl.className = "llm-msg-meta";
+                            metaEl.textContent = "stopped";
+                            assistantBubble.appendChild(metaEl);
+                            messages.push({ role: "assistant", content: fullText, meta: "stopped" });
+                        } else {
+                            assistantBubble.remove();
+                        }
                     } else if (event.done) {
                         // Final stats
                         const meta = `${event.elapsed}s \u00b7 ${event.tokens} tokens`;
@@ -383,7 +600,7 @@ function createChatWidget(node) {
                 }
             } else {
                 assistantBubble.remove();
-                appendBubble("system", `Error: ${err.message}`);
+                appendBubble("system", `Error: ${err.message}`, "", true);
             }
         } finally {
             abortController = null;
@@ -416,12 +633,14 @@ function createChatWidget(node) {
 
     clearBtn.addEventListener("click", () => {
         if (busy) stopGeneration();
+        stopSpeaking();
         messages = [];
         renderAllMessages();
     });
 
     unloadBtn.addEventListener("click", async () => {
         if (busy) stopGeneration();
+        stopSpeaking();
         try {
             await fetch("/llm_chat/unload", { method: "POST" });
         } catch (_) {}

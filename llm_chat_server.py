@@ -5,8 +5,10 @@ can send messages without going through ComfyUI's queue.
 
 Inference uses streaming (Server-Sent Events) so the frontend
 can display tokens as they arrive and abort mid-generation.
+Uses llama_set_abort_callback for instant mid-computation cancellation.
 """
 
+import ctypes
 import json
 import os
 import time
@@ -26,8 +28,28 @@ _llm_model_path = None
 _llm_ctx = None
 _llm_gpu = None
 
-# Cancel flag: set by stop/unload, checked by the producer between tokens
+# Cancel flag: set by stop/unload, checked by abort callback inside llama.cpp
 _cancel = threading.Event()
+
+# Keep a reference to the ctypes callback so it isn't garbage-collected
+_abort_cb_ref = None
+
+
+def _install_abort_callback(llm):
+    """Install a C-level abort callback that checks _cancel every compute step."""
+    global _abort_cb_ref
+    try:
+        from llama_cpp._ggml import ggml_abort_callback
+        from llama_cpp.llama_cpp import llama_set_abort_callback
+
+        @ggml_abort_callback
+        def _abort_cb(data):
+            return _cancel.is_set()
+
+        _abort_cb_ref = _abort_cb  # prevent GC
+        llama_set_abort_callback(llm.ctx, _abort_cb, None)
+    except Exception as exc:
+        print(f"[LLM-Chat] Could not install abort callback: {exc}")
 
 
 def _load_model(model_rel, context_length, gpu_layers):
@@ -58,6 +80,7 @@ def _load_model(model_rel, context_length, gpu_layers):
             n_gpu_layers=actual_gpu_layers,
             verbose=False,
         )
+        _install_abort_callback(_llm)
     except Exception as exc:
         _llm = None
         print(f"[LLM-Chat] FAILED to load model: {exc}")
@@ -69,19 +92,42 @@ def _load_model(model_rel, context_length, gpu_layers):
 
 
 def _unload_model():
-    global _llm, _llm_model_path, _llm_ctx, _llm_gpu
+    global _llm, _llm_model_path, _llm_ctx, _llm_gpu, _abort_cb_ref
     if _llm is not None:
+        # Remove the abort callback first (prevent dangling pointer)
+        try:
+            from llama_cpp.llama_cpp import llama_set_abort_callback
+            llama_set_abort_callback(_llm.ctx, None, None)
+        except Exception:
+            pass
+        _abort_cb_ref = None
+
+        # Explicitly close the model (frees native CUDA/CPU memory)
+        try:
+            _llm.close()
+        except Exception:
+            pass
+
         del _llm
         _llm = None
         _llm_model_path = None
         _llm_ctx = None
         _llm_gpu = None
+
+        # Double gc.collect to handle pointers freed by first pass
+        import gc
+        gc.collect()
+        gc.collect()
+
         try:
             import torch
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+                torch.cuda.synchronize()
         except Exception:
             pass
+
+        print("[LLM-Chat] VRAM released")
 
 
 # ── API routes ─────────────────────────────────────────────────────────────
@@ -100,12 +146,12 @@ async def llm_chat_models(request):
 async def llm_chat_send(request):
     """
     Stream a chat response via Server-Sent Events.
-    The frontend can abort the fetch to cancel generation.
 
     Sends events:
       data: {"token": "..."}        - each generated token
       data: {"done": true, ...}     - final message with stats
       data: {"error": "..."}        - on failure
+      data: {"stopped": true}       - generation was cancelled
     """
     try:
         data = await request.json()
@@ -164,7 +210,6 @@ async def llm_chat_send(request):
                 stream=True,
             )
             for chunk in stream:
-                # Check cancel flag between tokens
                 if _cancel.is_set():
                     break
                 delta = chunk.get("choices", [{}])[0].get("delta", {})
@@ -172,7 +217,11 @@ async def llm_chat_send(request):
                 if token:
                     q.put(token)
         except Exception as exc:
-            _error_holder[0] = exc
+            # Abort callback causes an exception — treat as cancellation
+            if _cancel.is_set():
+                pass
+            else:
+                _error_holder[0] = exc
         finally:
             q.put(_DONE)
 
@@ -184,14 +233,12 @@ async def llm_chat_send(request):
     start = time.perf_counter()
     cancelled = False
 
-    # Consume tokens from the queue, forwarding each as an SSE event.
     while True:
         try:
             tok = await loop.run_in_executor(
                 None, lambda: q.get(timeout=0.5)
             )
         except queue_mod.Empty:
-            # No token yet - check if client disconnected
             if request.transport is None or request.transport.is_closing():
                 _cancel.set()
                 cancelled = True
@@ -205,17 +252,20 @@ async def llm_chat_send(request):
         sse = f"data: {json.dumps({'token': tok})}\n\n"
         try:
             await resp.write(sse.encode("utf-8"))
-        except (ConnectionResetError, ConnectionAbortedError, Exception):
+        except Exception:
             _cancel.set()
             cancelled = True
             break
 
-    # Wait for the producer thread to finish (it should be quick now
-    # that _cancel is set, or it already finished naturally).
     thread.join(timeout=5.0)
 
     if cancelled or _cancel.is_set():
         print("[LLM-Chat] Generation stopped")
+        try:
+            sse = f"data: {json.dumps({'stopped': True, 'tokens': len(full_text)})}\n\n"
+            await resp.write(sse.encode("utf-8"))
+        except Exception:
+            pass
     elif _error_holder[0] is not None:
         err_msg = str(_error_holder[0])
         print(f"[LLM-Chat] Generation error: {err_msg}")
@@ -251,7 +301,7 @@ async def llm_chat_send(request):
 
 @routes.post("/llm_chat/stop")
 async def llm_chat_stop(request):
-    """Signal the current generation to stop."""
+    """Signal the current generation to stop immediately."""
     _cancel.set()
     print("[LLM-Chat] Stop requested")
     return web.json_response({"status": "stopping"})
@@ -261,7 +311,6 @@ async def llm_chat_stop(request):
 async def llm_chat_unload(request):
     """Stop generation and unload the model to free VRAM."""
     _cancel.set()
-    # Give the producer a moment to notice the cancel flag
     import asyncio
     await asyncio.sleep(0.5)
     with _model_lock:
