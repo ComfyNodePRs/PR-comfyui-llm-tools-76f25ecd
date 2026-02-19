@@ -15,9 +15,16 @@ import gc
 import io
 import os
 import struct
+import sys
 import threading
 import time
 from typing import Optional
+
+# ── Numba JIT workaround for Python 3.13 + librosa ────────────────────────────
+# numba's np.empty(dtype=bool) JIT compilation is broken on 3.13.
+# Disabling JIT before librosa imports avoids the crash entirely.
+if sys.version_info >= (3, 13):
+    os.environ.setdefault("NUMBA_DISABLE_JIT", "1")
 
 import librosa
 import numpy as np
