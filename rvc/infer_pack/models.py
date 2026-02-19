@@ -183,7 +183,7 @@ class SineGen(nn.Module):
         phase = phase * self.sine_amp
         noise = self.noise_std * torch.randn_like(phase)
         sines = (phase + noise) * uv + noise * (1 - uv)
-        return sines
+        return sines, uv, noise
 
 
 class SourceModuleHnNSF(nn.Module):
