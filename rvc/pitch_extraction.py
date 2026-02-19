@@ -190,7 +190,7 @@ class FeatureExtractor:
         return self.model_rmvpe
 
     def _find_rmvpe(self) -> str:
-        """Locate rmvpe.pt in the ComfyUI models tree."""
+        """Locate rmvpe.pt in the ComfyUI models tree; auto-download if missing."""
         candidates = []
         try:
             import folder_paths
@@ -205,8 +205,48 @@ class FeatureExtractor:
         for p in candidates:
             if os.path.exists(p):
                 return p
-        # Fall back to first candidate (will trigger download prompt or fail gracefully)
-        return candidates[0] if candidates else "rmvpe.pt"
+
+        # Auto-download rmvpe.pt
+        if not candidates:
+            raise RuntimeError("[RVC] Cannot determine models directory for rmvpe.pt")
+        dest = candidates[0]
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        url = ("https://huggingface.co/lj1995/VoiceConversionWebUI/"
+               "resolve/main/rmvpe.pt")
+        print(f"[RVC] Downloading rmvpe.pt → {dest}")
+        try:
+            import requests
+            r = requests.get(url, stream=True, timeout=120)
+            r.raise_for_status()
+            total = int(r.headers.get("content-length", 0))
+            tmp = dest + ".download"
+            downloaded = 0
+            with open(tmp, "wb") as fh:
+                for chunk in r.iter_content(65536):
+                    fh.write(chunk)
+                    downloaded += len(chunk)
+                    if total:
+                        pct = downloaded * 100 // total
+                        print(f"\r[RVC] rmvpe.pt: {pct}% ({downloaded}/{total})",
+                              end="", flush=True)
+            print()  # newline after progress
+            os.rename(tmp, dest)
+            print("[RVC] rmvpe.pt download complete.")
+            return dest
+        except Exception as e:
+            # Clean up partial download
+            tmp = dest + ".download"
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            raise RuntimeError(
+                f"[RVC] Could not download rmvpe.pt.\n"
+                f"Please manually download from:\n"
+                f"  {url}\n"
+                f"and place it at: {dest}"
+            ) from e
 
     def get_rmvpe(self, x: np.ndarray, **kwargs) -> np.ndarray:
         return self._rmvpe_model().infer_from_audio(x, thred=0.03)
