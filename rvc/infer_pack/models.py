@@ -612,7 +612,7 @@ class ResidualCouplingBlock(nn.Module):
                 x, _ = flow(x, x_mask, g=g, reverse=reverse)
         else:
             for flow in reversed(self.flows):
-                x = flow(x, x_mask, g=g, reverse=reverse)[0]
+                x = flow(x, x_mask, g=g, reverse=reverse)
         return x
 
 

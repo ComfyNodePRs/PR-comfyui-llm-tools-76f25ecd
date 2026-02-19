@@ -449,11 +449,41 @@ def get_vc(model_path: str,
 
 def _wav_bytes_to_numpy(wav_bytes: bytes):
     """Parse a 16-bit mono PCM WAV blob → (float32 array, sample_rate)."""
+    try:
+        import soundfile as sf
+        buf = io.BytesIO(wav_bytes)
+        audio, sr = sf.read(buf, dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        return audio, sr
+    except ImportError:
+        pass
+    # Fallback: manual WAV parsing (handles variable-length headers)
     buf = io.BytesIO(wav_bytes)
-    buf.seek(24)
-    sample_rate = struct.unpack("<I", buf.read(4))[0]
-    buf.seek(44)
-    pcm = np.frombuffer(buf.read(), dtype=np.int16).astype(np.float32) / 32768.0
+    riff = buf.read(4)
+    if riff != b"RIFF":
+        raise ValueError("Not a WAV file")
+    buf.read(4)  # file size
+    wave = buf.read(4)
+    if wave != b"WAVE":
+        raise ValueError("Not a WAV file")
+    sample_rate = 0
+    pcm_data = b""
+    while True:
+        chunk_hdr = buf.read(8)
+        if len(chunk_hdr) < 8:
+            break
+        chunk_id = chunk_hdr[:4]
+        chunk_size = struct.unpack("<I", chunk_hdr[4:8])[0]
+        if chunk_id == b"fmt ":
+            fmt_data = buf.read(chunk_size)
+            sample_rate = struct.unpack("<I", fmt_data[4:8])[0]
+        elif chunk_id == b"data":
+            pcm_data = buf.read(chunk_size)
+            break
+        else:
+            buf.read(chunk_size)
+    pcm = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
     return pcm, sample_rate
 
 
