@@ -101,7 +101,7 @@ def convert_with_rvc(wav_bytes: bytes, model_stem: str,
     if not _rvc_available:
         raise RuntimeError(
             "[RVC] Vendored rvc/ subpackage is not available. "
-            "Ensure torch, transformers, safetensors, librosa, and "
+            "Ensure torch, transformers, safetensors, soundfile, and "
             "faiss-cpu are installed."
         )
 

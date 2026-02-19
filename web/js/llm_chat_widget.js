@@ -262,8 +262,9 @@ function createChatWidget(node) {
     unloadBtn.textContent = "Unload model";
 
     // ── localStorage keys ────────────────────────────────────────────────
-    const LS_VOICE  = "llm_chat_tts_voice";
-    const LS_MODE   = "llm_chat_tts_mode";
+    const LS_VOICE   = "llm_chat_tts_voice";
+    const LS_RVC     = "llm_chat_rvc_model";
+    const LS_MODE    = "llm_chat_tts_mode";
 
     // TTS controls (hidden until detected)
     const ttsLabel = document.createElement("span");
@@ -289,11 +290,11 @@ function createChatWidget(node) {
         localStorage.setItem(LS_MODE, ttsModeSelect.value);
     });
 
+    // ── Base voice selector (Kokoro voices) ─────────────────────────────
     const voiceSelect = document.createElement("select");
-    voiceSelect.title = "TTS Voice";
+    voiceSelect.title = "Base voice (Kokoro TTS)";
     voiceSelect.style.display = "none";
 
-    // Static Kokoro voice groups
     const kokoroVoiceGroups = {
         "American F": ["af_heart", "af_bella", "af_nicole", "af_nova", "af_sarah", "af_sky", "af_alloy", "af_aoede", "af_jessica", "af_kore", "af_river"],
         "American M": ["am_adam", "am_echo", "am_eric", "am_liam", "am_michael", "am_onyx", "am_puck", "am_fenrir", "am_santa"],
@@ -314,15 +315,33 @@ function createChatWidget(node) {
         }
         voiceSelect.appendChild(optgroup);
     }
-    // RVC optgroup — populated dynamically after probe (kept as reference for refresh)
-    const rvcOptgroup = document.createElement("optgroup");
-    rvcOptgroup.label = "RVC";
-    voiceSelect.appendChild(rvcOptgroup);
 
-    // Restore saved voice (before probe, so selection is correct after optgroups load)
+    // Restore saved base voice
     const savedVoice = localStorage.getItem(LS_VOICE) || "af_heart";
     voiceSelect.addEventListener("change", () => {
         localStorage.setItem(LS_VOICE, voiceSelect.value);
+    });
+
+    // ── RVC model selector (separate from base voice) ───────────────────
+    const rvcLabel = document.createElement("span");
+    rvcLabel.className = "llm-tts-label";
+    rvcLabel.textContent = "RVC:";
+    rvcLabel.style.display = "none";
+
+    const rvcSelect = document.createElement("select");
+    rvcSelect.title = "RVC voice model (applies on top of base voice)";
+    rvcSelect.style.display = "none";
+
+    // "None" option (no RVC processing)
+    const rvcNoneOpt = document.createElement("option");
+    rvcNoneOpt.value = "";
+    rvcNoneOpt.textContent = "None";
+    rvcSelect.appendChild(rvcNoneOpt);
+
+    // Restore saved RVC model
+    const savedRvc = localStorage.getItem(LS_RVC) || "";
+    rvcSelect.addEventListener("change", () => {
+        localStorage.setItem(LS_RVC, rvcSelect.value);
     });
 
     toolbar.appendChild(clearBtn);
@@ -330,6 +349,8 @@ function createChatWidget(node) {
     toolbar.appendChild(ttsLabel);
     toolbar.appendChild(ttsModeSelect);
     toolbar.appendChild(voiceSelect);
+    toolbar.appendChild(rvcLabel);
+    toolbar.appendChild(rvcSelect);
 
     root.appendChild(msgArea);
     root.appendChild(inputArea);
@@ -352,27 +373,32 @@ function createChatWidget(node) {
             b.style.display = "";
         });
 
-        // Populate RVC optgroup from server response
-        const rvcModels = data.rvc_models || [];
-        // Clear any stale entries
-        while (rvcOptgroup.firstChild) rvcOptgroup.removeChild(rvcOptgroup.firstChild);
-        for (const stem of rvcModels) {
-            const opt = document.createElement("option");
-            opt.value = "rvc:" + stem;   // prefix so we can detect RVC selection
-            opt.textContent = stem;
-            rvcOptgroup.appendChild(opt);
-        }
-        // Remove the optgroup entirely if no RVC models
-        if (rvcModels.length === 0) {
-            rvcOptgroup.remove();
-        }
-
-        // Now restore saved voice (after all options are populated)
-        const allValues = Array.from(voiceSelect.options).map(o => o.value);
-        if (allValues.includes(savedVoice)) {
+        // Restore saved base voice
+        const allVoiceValues = Array.from(voiceSelect.options).map(o => o.value);
+        if (allVoiceValues.includes(savedVoice)) {
             voiceSelect.value = savedVoice;
         } else {
             voiceSelect.value = "af_heart";
+        }
+
+        // Populate RVC dropdown from server response
+        const rvcModels = data.rvc_models || [];
+        if (rvcModels.length > 0) {
+            rvcLabel.style.display = "";
+            rvcSelect.style.display = "";
+            for (const stem of rvcModels) {
+                const opt = document.createElement("option");
+                opt.value = stem;
+                opt.textContent = stem;
+                rvcSelect.appendChild(opt);
+            }
+            // Restore saved RVC model
+            const allRvcValues = Array.from(rvcSelect.options).map(o => o.value);
+            if (allRvcValues.includes(savedRvc)) {
+                rvcSelect.value = savedRvc;
+            } else {
+                rvcSelect.value = "";
+            }
         }
 
         const rvcNote = rvcModels.length > 0
@@ -466,16 +492,13 @@ function createChatWidget(node) {
     // ── voice / language resolution ──────────────────────────────────────
 
     /**
-     * Returns { kokoroVoice, rvcModel } from the current voiceSelect value.
-     * RVC voices are stored as "rvc:<stem>" — they always synthesize with
-     * af_heart (neutral) then pass through the RVC model.
+     * Returns { kokoroVoice, rvcModel, langCode } from the two dropdowns.
+     * Base voice is always the Kokoro voice; RVC is applied on top (or "").
      */
     function resolveVoice() {
-        const val = voiceSelect.value;
-        if (val.startsWith("rvc:")) {
-            return { kokoroVoice: "af_heart", rvcModel: val.slice(4), langCode: "en-us" };
-        }
-        return { kokoroVoice: val, rvcModel: "", langCode: getLangCode(val) };
+        const kokoroVoice = voiceSelect.value || "af_heart";
+        const rvcModel    = rvcSelect.value || "";
+        return { kokoroVoice, rvcModel, langCode: getLangCode(kokoroVoice) };
     }
 
     function getLangCode(voice) {
