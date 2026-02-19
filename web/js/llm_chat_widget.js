@@ -79,7 +79,7 @@ const CSS = `
     font-size: 14px;
     padding: 2px 4px;
     border-radius: 4px;
-    opacity: 0;
+    opacity: 0.5;
     transition: opacity 0.15s, color 0.15s, background 0.15s;
     line-height: 1;
     display: none;
@@ -607,6 +607,11 @@ function createChatWidget(node) {
                         metaEl.textContent = meta;
                         assistantBubble.appendChild(metaEl);
                         messages.push({ role: "assistant", content: fullText, meta });
+                        // Auto-speak the response if TTS is available
+                        if (ttsAvailable && fullText.trim()) {
+                            const speakBtn = assistantBubble.querySelector(".llm-speak-btn");
+                            speakText(fullText.trim(), speakBtn);
+                        }
                     }
                 }
             }
