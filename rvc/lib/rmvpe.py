@@ -235,7 +235,7 @@ class ConvBlockRes(nn.Module):
             nn.ReLU(),
         )
         if in_channels != out_channels:
-            self.shortcut = nn.Conv2d(in_channels, out_channels, 1, bias=False)
+            self.shortcut = nn.Conv2d(in_channels, out_channels, 1)
             self.is_shortcut = True
         else:
             self.is_shortcut = False
