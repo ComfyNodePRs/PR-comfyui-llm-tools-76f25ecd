@@ -201,18 +201,43 @@ def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
     tv = Version(transformers.__version__)
     dtype_kwarg = "dtype" if tv >= Version("4.56.0") else "torch_dtype"
 
-    # NOTE: Both low_cpu_mem_usage=True and device_map="cuda" cause transformers
-    # to use meta tensors during model construction, which breaks vibevoice's
-    # acoustic tokenizer __init__ (it calls .item() on a linspace tensor).
-    # Solution: load entirely on CPU first, then move to CUDA after construction.
+    # ── Work around meta-tensor initialization ──────────────────────────
+    # Newer transformers (≥4.52) unconditionally wraps model construction
+    # in `torch.device("meta")` (see `get_init_context`).  VibeVoice's
+    # sub-modules call .item() / .to("cpu") on tensors created during
+    # __init__, which is impossible on meta tensors.
+    #
+    # Fix: temporarily override `get_init_context` on the model class so
+    # it only sets the dtype context — **not** the meta-device context.
+    # The model is then constructed with real tensors on CPU, and we move
+    # it to CUDA afterwards.  This uses ~2 GB more RAM during init but
+    # avoids patching every vibevoice source file.
+    from contextlib import contextmanager
+    from transformers.modeling_utils import local_torch_dtype
+
+    _orig_get_init_context = VibeVoiceForConditionalGenerationInference.get_init_context
+
+    @classmethod
+    def _no_meta_init_context(cls, _dtype, is_quantized, _is_ds_init_called):
+        """Return init contexts WITHOUT torch.device('meta')."""
+        contexts = [local_torch_dtype(_dtype, cls.__name__)]
+        return contexts
+
+    VibeVoiceForConditionalGenerationInference.get_init_context = _no_meta_init_context
+
     model_kwargs = {
         "trust_remote_code": True,
         dtype_kwarg: dtype,
     }
 
-    _vv_model = VibeVoiceForConditionalGenerationInference.from_pretrained(
-        model_path, **model_kwargs
-    )
+    try:
+        _vv_model = VibeVoiceForConditionalGenerationInference.from_pretrained(
+            model_path, **model_kwargs
+        )
+    finally:
+        # Restore original so other models are unaffected
+        VibeVoiceForConditionalGenerationInference.get_init_context = _orig_get_init_context
+
     if torch.cuda.is_available():
         _vv_model = _vv_model.cuda()
     _vv_model.eval()
