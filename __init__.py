@@ -30,6 +30,10 @@ try:
     print("[LLM-Tools] Kokoro TTS enabled")
 except ImportError:
     print("[LLM-Tools] Kokoro TTS not available (install: pip install kokoro-onnx onnxruntime)")
+except Exception as e:
+    print(f"[LLM-Tools] Kokoro TTS failed to load: {e}")
+    import traceback
+    traceback.print_exc()
 
 WEB_DIRECTORY = "./web"
 

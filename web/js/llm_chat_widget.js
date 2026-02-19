@@ -303,8 +303,13 @@ function createChatWidget(node) {
             msgArea.querySelectorAll(".llm-speak-btn").forEach(b => {
                 b.style.display = "";
             });
+            console.log("[LLM-Chat] Kokoro TTS detected and enabled");
+        } else {
+            console.log("[LLM-Chat] Kokoro TTS not available (server returned " + r.status + ")");
         }
-    }).catch(() => {});
+    }).catch(() => {
+        console.log("[LLM-Chat] Kokoro TTS not available (endpoint not found)");
+    });
 
     // ── helpers ──────────────────────────────────────────────────────────
 
@@ -492,14 +497,15 @@ function createChatWidget(node) {
     // ── send / stop logic ───────────────────────────────────────────────
 
     function stopGeneration() {
-        // Tell the server to stop generating (cancel flag).
-        // The server will send a "stopped" SSE event and close the stream,
-        // which ends the fetch naturally.  We keep abortController as a
-        // safety net — if the stream hasn't ended after 3s we force-close it.
-        fetch("/llm_chat/stop", { method: "POST" }).catch(() => {});
+        console.log("[LLM-Chat] stopGeneration called, abortController:", !!abortController);
+        // Tell the server to cancel via the abort callback flag
+        fetch("/llm_chat/stop", { method: "POST" })
+            .then(r => console.log("[LLM-Chat] Stop request sent, status:", r.status))
+            .catch(e => console.log("[LLM-Chat] Stop request failed:", e));
+        // Abort the client-side fetch immediately so the UI unblocks
         if (abortController) {
-            const ac = abortController;
-            setTimeout(() => { ac.abort(); }, 3000);
+            abortController.abort();
+            abortController = null;
         }
     }
 

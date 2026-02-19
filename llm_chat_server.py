@@ -44,12 +44,19 @@ def _install_abort_callback(llm):
 
         @ggml_abort_callback
         def _abort_cb(data):
-            return _cancel.is_set()
+            if _cancel.is_set():
+                print("[LLM-Chat] Abort callback fired — stopping generation")
+                return True
+            return False
 
         _abort_cb_ref = _abort_cb  # prevent GC
-        llama_set_abort_callback(llm.ctx, _abort_cb, None)
+        ctx = llm.ctx
+        llama_set_abort_callback(ctx, _abort_cb, None)
+        print(f"[LLM-Chat] Abort callback installed (ctx={ctx})")
     except Exception as exc:
+        import traceback
         print(f"[LLM-Chat] Could not install abort callback: {exc}")
+        traceback.print_exc()
 
 
 def _load_model(model_rel, context_length, gpu_layers):
@@ -302,8 +309,9 @@ async def llm_chat_send(request):
 @routes.post("/llm_chat/stop")
 async def llm_chat_stop(request):
     """Signal the current generation to stop immediately."""
+    was_set = _cancel.is_set()
     _cancel.set()
-    print("[LLM-Chat] Stop requested")
+    print(f"[LLM-Chat] Stop requested (was_already_set={was_set})")
     return web.json_response({"status": "stopping"})
 
 
