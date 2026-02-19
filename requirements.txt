@@ -1,5 +1,25 @@
 llama-cpp-python
 
-# Optional: Kokoro TTS (uncomment or pip install manually to enable)
+# ── Kokoro TTS (uncomment or pip install to enable) ───────────────────────────
 # kokoro-onnx>=0.4.0
 # onnxruntime
+
+# ── RVC voice conversion (Python 3.13-compatible, no fairseq) ────────────────
+# These replace the broken rvc-python package (which requires fairseq==0.12.2
+# and numpy<=1.23.5, both incompatible with Python 3.13).
+#
+# Install with:
+#   pip install faiss-cpu praat-parselmouth pyworld torchfcpe \
+#               soundfile librosa transformers safetensors \
+#               monotonic-alignment-search requests
+#
+# faiss-cpu>=1.7.4          FAISS index for retrieval-based improvement
+# praat-parselmouth>=0.4.6  PM pitch extraction (optional, rmvpe is default)
+# pyworld>=0.3.5            harvest/dio pitch extraction (optional)
+# torchfcpe>=0.0.4          FCPE pitch extraction (optional)
+# soundfile>=0.12.0         audio I/O
+# librosa>=0.9.0            audio resampling & feature utilities
+# transformers>=4.30.0      HubertModel for content encoding
+# safetensors>=0.3.0        fast .safetensors weight loading
+# monotonic-alignment-search  monotonic alignment (training; not needed for inference)
+# requests                  used to auto-download content-vec-best on first use
