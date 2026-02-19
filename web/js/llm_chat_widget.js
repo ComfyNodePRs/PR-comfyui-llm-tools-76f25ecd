@@ -3,7 +3,7 @@ import { app } from "/scripts/app.js";
 /* ────────────────────────────────────────────────────────────────────────
    LLM Chat Widget – interactive chat panel embedded in a ComfyUI node.
    Uses SSE streaming so tokens appear live and generation is cancellable.
-   Includes Kokoro TTS for speaking assistant responses aloud.
+   Optionally supports Kokoro TTS (auto-detected at startup).
    ──────────────────────────────────────────────────────────────────────── */
 
 const CSS = `
@@ -67,7 +67,7 @@ const CSS = `
     margin-top: 3px;
 }
 
-/* ── speak button on assistant bubbles ────────────────────────────────── */
+/* ── speak button on assistant bubbles (hidden until TTS detected) ──── */
 .llm-speak-btn {
     position: absolute;
     top: 4px;
@@ -82,6 +82,7 @@ const CSS = `
     opacity: 0;
     transition: opacity 0.15s, color 0.15s, background 0.15s;
     line-height: 1;
+    display: none;
 }
 .llm-msg-assistant:hover .llm-speak-btn { opacity: 1; }
 .llm-speak-btn:hover { color: #5cb8ff; background: rgba(255,255,255,0.08); }
@@ -212,6 +213,7 @@ function createChatWidget(node) {
     let abortController = null; // for cancelling fetch
     let currentAudio = null;    // currently playing Audio object
     let currentSpeakBtn = null; // speak button that's currently active
+    let ttsAvailable = false;   // set to true after server probe succeeds
 
     // ── DOM ──────────────────────────────────────────────────────────────
     const root = document.createElement("div");
@@ -248,13 +250,15 @@ function createChatWidget(node) {
     const unloadBtn = document.createElement("button");
     unloadBtn.textContent = "Unload model";
 
-    // TTS voice selector
+    // TTS voice selector (hidden until detected)
     const ttsLabel = document.createElement("span");
     ttsLabel.className = "llm-tts-label";
     ttsLabel.textContent = "TTS:";
+    ttsLabel.style.display = "none";
 
     const voiceSelect = document.createElement("select");
     voiceSelect.title = "TTS Voice";
+    voiceSelect.style.display = "none";
     // Populate with common voices, grouped by region
     const voiceGroups = {
         "American F": ["af_heart", "af_bella", "af_nicole", "af_nova", "af_sarah", "af_sky", "af_alloy", "af_aoede", "af_jessica", "af_kore", "af_river"],
@@ -287,6 +291,21 @@ function createChatWidget(node) {
     root.appendChild(inputArea);
     root.appendChild(toolbar);
 
+    // ── Probe for TTS availability ──────────────────────────────────────
+    // Ping the server endpoint — if kokoro_tts is installed, the route exists.
+    // If not, the fetch 404s silently and TTS stays hidden.
+    fetch("/kokoro_tts/voices").then(r => {
+        if (r.ok) {
+            ttsAvailable = true;
+            ttsLabel.style.display = "";
+            voiceSelect.style.display = "";
+            // Show speak buttons on any existing assistant bubbles
+            msgArea.querySelectorAll(".llm-speak-btn").forEach(b => {
+                b.style.display = "";
+            });
+        }
+    }).catch(() => {});
+
     // ── helpers ──────────────────────────────────────────────────────────
 
     function getWidgetValue(name) {
@@ -313,17 +332,21 @@ function createChatWidget(node) {
     function appendBubble(role, content, meta, force) {
         const div = document.createElement("div");
         div.className = `llm-msg llm-msg-${role}`;
-        div.textContent = content;
+        // Always create an explicit text node so childNodes[0] is stable
+        // for streaming updates (textContent="" wouldn't create one).
+        const textNode = document.createTextNode(content);
+        div.appendChild(textNode);
 
-        // Add speak button to assistant bubbles
+        // Add speak button to assistant bubbles (hidden until TTS detected)
         if (role === "assistant") {
             const speakBtn = document.createElement("button");
             speakBtn.className = "llm-speak-btn";
             speakBtn.innerHTML = "\u{1F50A}";  // speaker emoji
             speakBtn.title = "Speak this message";
+            if (ttsAvailable) speakBtn.style.display = "";
             speakBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
-                // Get the text content (excluding meta line)
+                // Get the text content (excluding meta line and speak btn)
                 const textContent = div.childNodes[0]?.textContent || div.textContent;
                 speakText(textContent, speakBtn);
             });
@@ -379,6 +402,8 @@ function createChatWidget(node) {
     }
 
     async function speakText(text, btn) {
+        if (!ttsAvailable) return;
+
         // If already speaking from this button, stop
         if (currentSpeakBtn === btn) {
             stopSpeaking();
@@ -553,7 +578,6 @@ function createChatWidget(node) {
                     if (event.token) {
                         fullText += event.token;
                         // Update text content but preserve the speak button
-                        const speakBtn = assistantBubble.querySelector(".llm-speak-btn");
                         assistantBubble.childNodes[0].textContent = fullText;
                         scrollToBottom();
                     } else if (event.error) {

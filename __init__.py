@@ -10,17 +10,26 @@ from .llm_chat_interactive import (
     NODE_CLASS_MAPPINGS as INTERACTIVE_NODES,
     NODE_DISPLAY_NAME_MAPPINGS as INTERACTIVE_NAMES,
 )
-from .kokoro_tts_node import (
-    NODE_CLASS_MAPPINGS as TTS_NODES,
-    NODE_DISPLAY_NAME_MAPPINGS as TTS_NAMES,
-)
 
 # Register API routes (runs at import time, decorators attach to PromptServer)
 from . import llm_chat_server  # noqa: F401
-from . import kokoro_tts_server  # noqa: F401
 
-NODE_CLASS_MAPPINGS = {**GGUF_NODES, **CHAT_NODES, **INTERACTIVE_NODES, **TTS_NODES}
-NODE_DISPLAY_NAME_MAPPINGS = {**GGUF_NAMES, **CHAT_NAMES, **INTERACTIVE_NAMES, **TTS_NAMES}
+NODE_CLASS_MAPPINGS = {**GGUF_NODES, **CHAT_NODES, **INTERACTIVE_NODES}
+NODE_DISPLAY_NAME_MAPPINGS = {**GGUF_NAMES, **CHAT_NAMES, **INTERACTIVE_NAMES}
+
+# ── Optional: Kokoro TTS (requires `pip install kokoro-onnx`) ─────────────
+try:
+    from .kokoro_tts_node import (
+        NODE_CLASS_MAPPINGS as TTS_NODES,
+        NODE_DISPLAY_NAME_MAPPINGS as TTS_NAMES,
+    )
+    from . import kokoro_tts_server  # noqa: F401
+
+    NODE_CLASS_MAPPINGS.update(TTS_NODES)
+    NODE_DISPLAY_NAME_MAPPINGS.update(TTS_NAMES)
+    print("[LLM-Tools] Kokoro TTS enabled")
+except ImportError:
+    print("[LLM-Tools] Kokoro TTS not available (install: pip install kokoro-onnx onnxruntime)")
 
 WEB_DIRECTORY = "./web"
 
