@@ -264,6 +264,11 @@ class VC(FeatureExtractor):
                 feats = feats.to(feats0.dtype)
 
         p_len_t = torch.tensor([p_len], device=self.device).long()
+        # Cast all float inputs to match model dtype (half or float)
+        target_dtype = torch.float16 if self.is_half else torch.float32
+        feats = feats.to(target_dtype)
+        if pitch is not None:
+            pitchf = pitchf.to(target_dtype)
         with torch.no_grad():
             if pitch is not None and pitchf is not None:
                 audio1 = (
