@@ -215,6 +215,17 @@ function createChatWidget(node) {
     let currentSpeakBtn = null; // speak button that's currently active
     let ttsAvailable = false;   // set to true after server probe succeeds
 
+    // ── TTS sentence queue state ─────────────────────────────────────────
+    // sentenceQueue: array of sentence strings waiting to be fetched/played
+    // ttsRunning: true while the queue drain loop is active
+    // sentenceBuf: accumulates streamed tokens until a sentence boundary
+    let sentenceQueue  = [];
+    let ttsRunning     = false;
+    let sentenceBuf    = "";
+    // generation session id — incremented on each new send() so a stale
+    // queue drain from a previous turn stops itself.
+    let ttsSessionId   = 0;
+
     // ── DOM ──────────────────────────────────────────────────────────────
     const root = document.createElement("div");
     root.className = "llm-chat-root";
@@ -250,11 +261,23 @@ function createChatWidget(node) {
     const unloadBtn = document.createElement("button");
     unloadBtn.textContent = "Unload model";
 
-    // TTS voice selector (hidden until detected)
+    // TTS controls (hidden until detected)
     const ttsLabel = document.createElement("span");
     ttsLabel.className = "llm-tts-label";
     ttsLabel.textContent = "TTS:";
     ttsLabel.style.display = "none";
+
+    // TTS mode selector
+    const ttsModeSelect = document.createElement("select");
+    ttsModeSelect.title = "TTS playback mode";
+    ttsModeSelect.style.display = "none";
+    for (const [val, label] of [["off", "Off"], ["sentence", "Sentence"], ["full", "Full"]]) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = label;
+        if (val === "sentence") opt.selected = true;
+        ttsModeSelect.appendChild(opt);
+    }
 
     const voiceSelect = document.createElement("select");
     voiceSelect.title = "TTS Voice";
@@ -285,6 +308,7 @@ function createChatWidget(node) {
     toolbar.appendChild(clearBtn);
     toolbar.appendChild(unloadBtn);
     toolbar.appendChild(ttsLabel);
+    toolbar.appendChild(ttsModeSelect);
     toolbar.appendChild(voiceSelect);
 
     root.appendChild(msgArea);
@@ -292,14 +316,12 @@ function createChatWidget(node) {
     root.appendChild(toolbar);
 
     // ── Probe for TTS availability ──────────────────────────────────────
-    // Ping the server endpoint — if kokoro_tts is installed, the route exists.
-    // If not, the fetch 404s silently and TTS stays hidden.
     fetch("/kokoro_tts/voices").then(r => {
         if (r.ok) {
             ttsAvailable = true;
             ttsLabel.style.display = "";
+            ttsModeSelect.style.display = "";
             voiceSelect.style.display = "";
-            // Show speak buttons on any existing assistant bubbles
             msgArea.querySelectorAll(".llm-speak-btn").forEach(b => {
                 b.style.display = "";
             });
@@ -351,7 +373,7 @@ function createChatWidget(node) {
             if (ttsAvailable) speakBtn.style.display = "";
             speakBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
-                // Get the text content (excluding meta line and speak btn)
+                // Always speak the full bubble text regardless of mode
                 const textContent = div.childNodes[0]?.textContent || div.textContent;
                 speakText(textContent, speakBtn);
             });
@@ -392,38 +414,9 @@ function createChatWidget(node) {
         scrollToBottom();
     }
 
-    // ── TTS speak logic ─────────────────────────────────────────────────
+    // ── voice / language resolution ──────────────────────────────────────
 
-    function stopSpeaking() {
-        if (currentAudio) {
-            currentAudio.pause();
-            currentAudio = null;
-        }
-        if (currentSpeakBtn) {
-            currentSpeakBtn.classList.remove("speaking");
-            currentSpeakBtn.innerHTML = "\u{1F50A}";
-            currentSpeakBtn = null;
-        }
-    }
-
-    async function speakText(text, btn) {
-        if (!ttsAvailable) return;
-
-        // If already speaking from this button, stop
-        if (currentSpeakBtn === btn) {
-            stopSpeaking();
-            return;
-        }
-
-        // Stop any current playback
-        stopSpeaking();
-
-        if (!text || !text.trim()) return;
-
-        const voice = voiceSelect.value;
-
-        // Determine language code from voice prefix
-        let langCode = "en-us";
+    function getLangCode(voice) {
         const prefix = voice.substring(0, 2);
         const langMap = {
             af: "en-us", am: "en-us",
@@ -435,62 +428,212 @@ function createChatWidget(node) {
             hf: "hi",    hm: "hi",
             pf: "pt-br", pm: "pt-br",
         };
-        // Special case: if_ and im_ are Italian
-        if (voice.startsWith("if_") || voice.startsWith("im_")) {
-            langCode = "it";
-        } else if (langMap[prefix]) {
-            langCode = langMap[prefix];
+        if (voice.startsWith("if_") || voice.startsWith("im_")) return "it";
+        return langMap[prefix] || "en-us";
+    }
+
+    /** Fetch a WAV blob for the given text from the TTS server. */
+    async function fetchTTSBlob(text) {
+        const voice = voiceSelect.value;
+        const resp = await fetch("/kokoro_tts/speak", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                text: text.trim(),
+                voice: voice,
+                language: getLangCode(voice),
+                speed: 1.0,
+            }),
+        });
+        if (!resp.ok) {
+            const err = await resp.json().catch(() => ({ error: "TTS failed" }));
+            throw new Error(err.error || `HTTP ${resp.status}`);
         }
+        return resp.blob();
+    }
 
-        // Update UI
-        btn.classList.add("speaking");
-        btn.innerHTML = "\u23F9";  // stop symbol
-        currentSpeakBtn = btn;
-
-        try {
-            const resp = await fetch("/kokoro_tts/speak", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    text: text.trim(),
-                    voice: voice,
-                    language: langCode,
-                    speed: 1.0,
-                }),
-            });
-
-            if (!resp.ok) {
-                const err = await resp.json().catch(() => ({ error: "TTS failed" }));
-                throw new Error(err.error || `HTTP ${resp.status}`);
-            }
-
-            const blob = await resp.blob();
+    /** Play a blob URL, resolve when playback ends. */
+    function playBlob(blob) {
+        return new Promise((resolve, reject) => {
             const url = URL.createObjectURL(blob);
             const audio = new Audio(url);
             currentAudio = audio;
+            audio.addEventListener("ended", () => { URL.revokeObjectURL(url); currentAudio = null; resolve(); });
+            audio.addEventListener("error", () => { URL.revokeObjectURL(url); currentAudio = null; reject(new Error("audio playback error")); });
+            audio.play().catch(reject);
+        });
+    }
 
-            audio.addEventListener("ended", () => {
-                URL.revokeObjectURL(url);
-                stopSpeaking();
-            });
+    // ── TTS stop / error helpers ─────────────────────────────────────────
 
-            audio.addEventListener("error", () => {
-                URL.revokeObjectURL(url);
-                stopSpeaking();
-            });
+    function stopSpeaking() {
+        // Stop queue drain for the current session
+        ttsSessionId++;
+        sentenceQueue = [];
+        sentenceBuf   = "";
+        ttsRunning    = false;
 
-            await audio.play();
+        if (currentAudio) {
+            currentAudio.pause();
+            currentAudio = null;
+        }
+        if (currentSpeakBtn) {
+            currentSpeakBtn.classList.remove("speaking");
+            currentSpeakBtn.innerHTML = "\u{1F50A}";
+            currentSpeakBtn = null;
+        }
+    }
+
+    function showTTSError() {
+        const origColor = ttsLabel.style.color;
+        ttsLabel.textContent = "TTS error!";
+        ttsLabel.style.color = "#f44";
+        setTimeout(() => {
+            ttsLabel.textContent = "TTS:";
+            ttsLabel.style.color = origColor;
+        }, 3000);
+    }
+
+    // ── sentence queue drain ─────────────────────────────────────────────
+
+    /**
+     * Start (or continue) draining sentenceQueue.
+     * For each sentence: pre-fetch the next while the current is playing.
+     * Stops when the queue is empty AND generation is done (queueDone=true).
+     *
+     * sessionId is captured at call time so a new send() invalidates old drains.
+     */
+    async function drainQueue(sessionId, speakBtn, queueDoneRef) {
+        if (ttsRunning) return;   // already draining
+        ttsRunning = true;
+
+        let prefetchPromise = null;
+
+        try {
+            while (true) {
+                // If we have a prefetched blob ready, use it; otherwise fetch now
+                let blob;
+                if (prefetchPromise) {
+                    blob = await prefetchPromise;
+                    prefetchPromise = null;
+                } else {
+                    if (sentenceQueue.length === 0) {
+                        // Nothing ready yet — wait for more sentences or end
+                        if (queueDoneRef.done) break;
+                        await new Promise(r => setTimeout(r, 50));
+                        continue;
+                    }
+                    const sentence = sentenceQueue.shift();
+                    try {
+                        blob = await fetchTTSBlob(sentence);
+                    } catch (e) {
+                        console.error("[Kokoro-TTS] fetch error:", e);
+                        showTTSError();
+                        continue;
+                    }
+                }
+
+                // Abort if session changed (new message sent or stopped)
+                if (sessionId !== ttsSessionId) break;
+
+                // Prefetch the next sentence while we prepare to play
+                if (sentenceQueue.length > 0) {
+                    const nextSentence = sentenceQueue.shift();
+                    prefetchPromise = fetchTTSBlob(nextSentence).catch(e => {
+                        console.error("[Kokoro-TTS] prefetch error:", e);
+                        return null;
+                    });
+                }
+
+                // Play current blob
+                if (speakBtn) {
+                    speakBtn.classList.add("speaking");
+                    speakBtn.innerHTML = "\u23F9";
+                    currentSpeakBtn = speakBtn;
+                }
+                try {
+                    await playBlob(blob);
+                } catch (e) {
+                    console.error("[Kokoro-TTS] play error:", e);
+                    showTTSError();
+                }
+
+                if (sessionId !== ttsSessionId) break;
+
+                // If prefetch returned null (error), skip it
+                if (prefetchPromise !== null) {
+                    const prefetched = await prefetchPromise;
+                    prefetchPromise = null;
+                    if (prefetched === null) continue;
+                    // Put the blob back as a resolved promise for next iteration
+                    prefetchPromise = Promise.resolve(prefetched);
+                }
+
+                // Check for more work
+                if (sentenceQueue.length === 0 && queueDoneRef.done) break;
+            }
+        } finally {
+            ttsRunning = false;
+            if (sessionId === ttsSessionId && speakBtn) {
+                speakBtn.classList.remove("speaking");
+                speakBtn.innerHTML = "\u{1F50A}";
+                if (currentSpeakBtn === speakBtn) currentSpeakBtn = null;
+            }
+        }
+    }
+
+    /**
+     * Split accumulated buffer into completed sentences.
+     * A sentence ends at . ! ? followed by whitespace or end-of-string,
+     * or at a newline paragraph break (\n\n).
+     * Returns { sentences: string[], remainder: string }
+     */
+    function extractSentences(buf) {
+        const sentences = [];
+        // Match sentence-ending punctuation followed by space/newline,
+        // or double newline (paragraph break).
+        const re = /[^]*?(?:[.!?]["\u201d]?(?:\s|$)|\n\n)/g;
+        let lastIndex = 0;
+        let m;
+        while ((m = re.exec(buf)) !== null) {
+            const s = m[0].trim();
+            if (s.length > 0) sentences.push(s);
+            lastIndex = re.lastIndex;
+        }
+        return { sentences, remainder: buf.slice(lastIndex) };
+    }
+
+    // ── Manual speak (full-text, from speak button) ──────────────────────
+
+    async function speakText(text, btn) {
+        if (!ttsAvailable) return;
+
+        // Toggle off if already speaking from this button
+        if (currentSpeakBtn === btn) {
+            stopSpeaking();
+            return;
+        }
+
+        stopSpeaking();
+        if (!text || !text.trim()) return;
+
+        btn.classList.add("speaking");
+        btn.innerHTML = "\u23F9";
+        currentSpeakBtn = btn;
+
+        try {
+            const blob = await fetchTTSBlob(text);
+            if (currentSpeakBtn !== btn) return; // cancelled while fetching
+            await playBlob(blob);
         } catch (err) {
             console.error("[Kokoro-TTS]", err);
-            stopSpeaking();
-            // Show a brief error in the toolbar area
-            const origColor = ttsLabel.style.color;
-            ttsLabel.textContent = "TTS error!";
-            ttsLabel.style.color = "#f44";
-            setTimeout(() => {
-                ttsLabel.textContent = "TTS:";
-                ttsLabel.style.color = origColor;
-            }, 3000);
+            showTTSError();
+        } finally {
+            if (currentSpeakBtn === btn) {
+                btn.classList.remove("speaking");
+                btn.innerHTML = "\u{1F50A}";
+                currentSpeakBtn = null;
+            }
         }
     }
 
@@ -498,11 +641,9 @@ function createChatWidget(node) {
 
     function stopGeneration() {
         console.log("[LLM-Chat] stopGeneration called, abortController:", !!abortController);
-        // Tell the server to cancel via the abort callback flag
         fetch("/llm_chat/stop", { method: "POST" })
             .then(r => console.log("[LLM-Chat] Stop request sent, status:", r.status))
             .catch(e => console.log("[LLM-Chat] Stop request failed:", e));
-        // Abort the client-side fetch immediately so the UI unblocks
         if (abortController) {
             abortController.abort();
             abortController = null;
@@ -538,11 +679,26 @@ function createChatWidget(node) {
 
         setUIBusy(true);
 
+        // Reset TTS queue state for this new turn
+        stopSpeaking();
+        const mySession = ++ttsSessionId;
+        sentenceQueue = [];
+        sentenceBuf   = "";
+        const queueDoneRef = { done: false };
+
+        const ttsMode = ttsAvailable ? ttsModeSelect.value : "off";
+
         // Create a bubble for the assistant response that we'll stream into
         const assistantBubble = appendBubble("assistant", "", "", true);
+        const speakBtn = assistantBubble.querySelector(".llm-speak-btn");
         let fullText = "";
 
         abortController = new AbortController();
+
+        // Kick off sentence queue drain (no-op for "off" and "full" modes)
+        if (ttsMode === "sentence") {
+            drainQueue(mySession, speakBtn, queueDoneRef);
+        }
 
         try {
             const resp = await fetch("/llm_chat/send", {
@@ -586,10 +742,24 @@ function createChatWidget(node) {
                         // Update text content but preserve the speak button
                         assistantBubble.childNodes[0].textContent = fullText;
                         scrollToBottom();
+
+                        // Feed sentence mode: accumulate and extract complete sentences
+                        if (ttsMode === "sentence" && mySession === ttsSessionId) {
+                            sentenceBuf += event.token;
+                            const { sentences, remainder } = extractSentences(sentenceBuf);
+                            sentenceBuf = remainder;
+                            for (const s of sentences) {
+                                sentenceQueue.push(s);
+                            }
+                            // Wake up the drain loop if it went idle
+                            if (!ttsRunning && sentences.length > 0) {
+                                drainQueue(mySession, speakBtn, queueDoneRef);
+                            }
+                        }
+
                     } else if (event.error) {
                         throw new Error(event.error);
                     } else if (event.stopped) {
-                        // Server confirmed generation was stopped
                         if (fullText) {
                             const metaEl = document.createElement("div");
                             metaEl.className = "llm-msg-meta";
@@ -607,9 +777,20 @@ function createChatWidget(node) {
                         metaEl.textContent = meta;
                         assistantBubble.appendChild(metaEl);
                         messages.push({ role: "assistant", content: fullText, meta });
-                        // Auto-speak the response if TTS is available
-                        if (ttsAvailable && fullText.trim()) {
-                            const speakBtn = assistantBubble.querySelector(".llm-speak-btn");
+
+                        if (ttsMode === "sentence" && mySession === ttsSessionId) {
+                            // Flush any remaining partial sentence
+                            if (sentenceBuf.trim()) {
+                                sentenceQueue.push(sentenceBuf.trim());
+                                sentenceBuf = "";
+                            }
+                            queueDoneRef.done = true;
+                            // Ensure drain loop is running to finish remaining items
+                            if (!ttsRunning) {
+                                drainQueue(mySession, speakBtn, queueDoneRef);
+                            }
+                        } else if (ttsMode === "full" && mySession === ttsSessionId && fullText.trim()) {
+                            // Full mode: speak the entire response once done
                             speakText(fullText.trim(), speakBtn);
                         }
                     }
@@ -640,6 +821,8 @@ function createChatWidget(node) {
         } finally {
             abortController = null;
             setUIBusy(false);
+            // Mark queue as done so drain loop can exit if still running
+            queueDoneRef.done = true;
         }
     }
 
