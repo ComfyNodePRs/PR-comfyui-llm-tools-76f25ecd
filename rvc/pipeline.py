@@ -232,7 +232,7 @@ class VC(FeatureExtractor):
             if self.is_half:
                 npy = npy.astype("float32")
             try:
-                score, ix = index.search(npy, k=1)
+                score, ix = index.search(npy, k=8)
                 weight = np.square(1 / score)
                 weight /= weight.sum(axis=1, keepdims=True)
                 npy = np.sum(big_npy[ix] * np.expand_dims(weight, axis=2), axis=1)

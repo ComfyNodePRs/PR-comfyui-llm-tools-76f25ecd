@@ -151,7 +151,8 @@ class Generator(nn.Module):
 
 
 class SineGen(nn.Module):
-    """Sine wave generator for neural source-filter (NSF) vocoder."""
+    """Sine wave generator for neural source-filter (NSF) vocoder.
+    Matches the official RVC implementation exactly."""
 
     def __init__(self, samp_rate, harmonic_num=0, sine_amp=0.1,
                  noise_std=0.003, voiced_threshold=0, flag_for_pulse=False):
@@ -168,22 +169,42 @@ class SineGen(nn.Module):
         uv = uv * (f0 > self.voiced_threshold).float()
         return uv
 
-    def forward(self, f0, upp):
-        f0 = f0[:, None]  # (B, T) → (B, 1, T)
-        B, _, T = f0.shape
-        uv = self._f02uv(f0)
-        uv = F.interpolate(uv, scale_factor=float(upp), mode="nearest")
-        f0 = F.interpolate(f0, scale_factor=float(upp), mode="nearest")
+    def _f02sine(self, f0, upp):
+        """f0: (B, T, 1)  →  sines: (B, T*upp, dim)"""
+        # Create upsample ramp: [1, 2, ..., upp]
+        a = torch.arange(1, upp + 1, dtype=f0.dtype, device=f0.device)
+        # rad = f0 / sr * [1..upp]  →  (B, T, upp)
+        rad = f0 / self.sampling_rate * a
+        # Phase-stable accumulation across frames
+        rad2 = torch.fmod(rad[:, :-1, -1:].float() + 0.5, 1.0) - 0.5
+        rad_acc = rad2.cumsum(dim=1).fmod(1.0).to(f0)
+        rad += F.pad(rad_acc, (0, 0, 1, 0), mode="constant")
+        # Reshape to (B, T*upp, 1)
+        rad = rad.reshape(f0.shape[0], -1, 1)
+        # Multiply by harmonic indices [1, 2, ..., dim]
+        b = torch.arange(1, self.dim + 1, dtype=f0.dtype, device=f0.device).reshape(1, 1, -1)
+        rad = rad * b
+        # Random initial phase (zero for fundamental)
+        rand_ini = torch.rand(1, 1, self.dim, device=f0.device)
+        rand_ini[..., 0] = 0
+        rad += rand_ini
+        sines = torch.sin(2 * math.pi * rad)
+        return sines
 
-        rad = torch.cumsum(f0 / self.sampling_rate, dim=-1)
-        rand_ini = torch.rand(f0.shape[0], self.dim, device=f0.device)
-        rand_ini[:, 0] = 0
-
-        phase = (2 * math.pi * (rad + rand_ini.unsqueeze(-1))).sin()
-        phase = phase * self.sine_amp
-        noise = self.noise_std * torch.randn_like(phase)
-        sines = (phase + noise) * uv + noise * (1 - uv)
-        return sines, uv, noise
+    def forward(self, f0: torch.Tensor, upp: int):
+        """f0: (B, T)  →  (sines, uv, noise) each (B, T*upp, dim)"""
+        with torch.no_grad():
+            f0 = f0.unsqueeze(-1)  # (B, T) → (B, T, 1)
+            sine_waves = self._f02sine(f0, upp) * self.sine_amp
+            uv = self._f02uv(f0)
+            # Upsample uv: (B, T, 1) → transpose → (B, 1, T) → interp → (B, 1, T*upp) → transpose → (B, T*upp, 1)
+            uv = F.interpolate(
+                uv.transpose(2, 1), scale_factor=float(upp), mode="nearest"
+            ).transpose(2, 1)
+            noise_amp = uv * self.noise_std + (1 - uv) * self.sine_amp / 3
+            noise = noise_amp * torch.randn_like(sine_waves)
+            sine_waves = sine_waves * uv + noise
+        return sine_waves, uv, noise
 
 
 class SourceModuleHnNSF(nn.Module):
@@ -197,12 +218,12 @@ class SourceModuleHnNSF(nn.Module):
         self.l_linear = nn.Linear(harmonic_num + 1, 1)
         self.l_tanh = nn.Tanh()
 
-    def forward(self, x, upp=None):
+    def forward(self, x: torch.Tensor, upp: int = 1):
         sine_wavs, uv, _ = self.l_sin_gen(x, upp)
         # Cast to match linear layer dtype (handles float16 models)
         sine_wavs = sine_wavs.to(self.l_linear.weight.dtype)
-        sine_merge = self.l_tanh(self.l_linear(sine_wavs.transpose(1, 2)))
-        return sine_merge, None, None
+        sine_merge = self.l_tanh(self.l_linear(sine_wavs))
+        return sine_merge, None, None  # (B, T*upp, 1), None, None
 
 
 class GeneratorNSF(nn.Module):
@@ -298,9 +319,11 @@ class TextEncoder256(nn.Module):
         self.proj = nn.Conv1d(hidden_channels, out_channels * 2, 1)
 
     def forward(self, phone, pitch, lengths):
-        x = self.emb_phone(phone)
-        if self.emb_pitch is not None and pitch is not None:
-            x += self.emb_pitch(pitch)
+        if pitch is None:
+            x = self.emb_phone(phone)
+        else:
+            x = self.emb_phone(phone) + self.emb_pitch(pitch)
+        x = x * math.sqrt(self.hidden_channels)
         x = self.lrelu(x)
         x = torch.transpose(x, 1, -1)
         x_mask = torch.unsqueeze(_sequence_mask(lengths, x.size(2)), 1).to(x.dtype)
@@ -328,9 +351,11 @@ class TextEncoder768(nn.Module):
         self.proj = nn.Conv1d(hidden_channels, out_channels * 2, 1)
 
     def forward(self, phone, pitch, lengths):
-        x = self.emb_phone(phone)
-        if self.emb_pitch is not None and pitch is not None:
-            x += self.emb_pitch(pitch)
+        if pitch is None:
+            x = self.emb_phone(phone)
+        else:
+            x = self.emb_phone(phone) + self.emb_pitch(pitch)
+        x = x * math.sqrt(self.hidden_channels)
         x = self.lrelu(x)
         x = torch.transpose(x, 1, -1)
         x_mask = torch.unsqueeze(_sequence_mask(lengths, x.size(2)), 1).to(x.dtype)
@@ -450,13 +475,66 @@ class _MultiHeadAttention(nn.Module):
         value = value.view(B, self.n_heads, self.k_channels, T_t).transpose(2, 3)
 
         scores = torch.matmul(query / math.sqrt(self.k_channels), key.transpose(-2, -1))
+
+        # Relative position embeddings
+        if self.window_size is not None:
+            assert T_s == T_t, "Relative attention requires equal query/key lengths"
+            key_relative_embeddings = self._get_relative_embeddings(self.emb_rel_k, T_s)
+            rel_logits = self._matmul_with_relative_keys(query / math.sqrt(self.k_channels), key_relative_embeddings)
+            scores_local = self._relative_position_to_absolute_position(rel_logits)
+            scores = scores + scores_local
+
         if mask is not None:
             scores = scores.masked_fill(mask == 0, -1e4)
         p_attn = F.softmax(scores, dim=-1)
         p_attn = self.drop(p_attn)
         output = torch.matmul(p_attn, value)
+
+        # Relative position embeddings for values
+        if self.window_size is not None:
+            relative_weights = self._absolute_position_to_relative_position(p_attn)
+            value_relative_embeddings = self._get_relative_embeddings(self.emb_rel_v, T_s)
+            output = output + self._matmul_with_relative_values(relative_weights, value_relative_embeddings)
+
         output = output.transpose(2, 3).contiguous().view(B, C, T_s)
         return output, p_attn
+
+    def _matmul_with_relative_values(self, x, y):
+        return torch.matmul(x, y.unsqueeze(0))
+
+    def _matmul_with_relative_keys(self, x, y):
+        return torch.matmul(x, y.unsqueeze(0).transpose(-2, -1))
+
+    def _get_relative_embeddings(self, relative_embeddings, length):
+        max_relative_position = 2 * self.window_size + 1
+        # Pad or slice to fit the sequence length
+        pad_length = max(length - (self.window_size + 1), 0)
+        slice_start = max((self.window_size + 1) - length, 0)
+        slice_end = slice_start + 2 * length - 1
+        if pad_length > 0:
+            padded = F.pad(relative_embeddings, [0, 0, pad_length, pad_length, 0, 0])
+        else:
+            padded = relative_embeddings
+        return padded[:, slice_start:slice_end]
+
+    def _relative_position_to_absolute_position(self, x):
+        """(B, H, T, 2T-1) → (B, H, T, T)"""
+        batch, heads, length, _ = x.size()
+        # Pad and reshape
+        x = F.pad(x, [0, 1])
+        x_flat = x.view(batch, heads, length * (2 * length))
+        x_flat = F.pad(x_flat, [0, length - 1])
+        x_final = x_flat.view(batch, heads, length + 1, 2 * length - 1)[:, :, :length, length - 1:]
+        return x_final
+
+    def _absolute_position_to_relative_position(self, x):
+        """(B, H, T, T) → (B, H, T, 2T-1)"""
+        batch, heads, length, _ = x.size()
+        x = F.pad(x, [0, length - 1])
+        x_flat = x.view(batch, heads, length ** 2 + length * (length - 1))
+        x_flat = F.pad(x_flat, [length, 0])
+        x_final = x_flat.view(batch, heads, length, 2 * length)[:, :, :, 1:]
+        return x_final
 
 
 class _FFN(nn.Module):
@@ -535,7 +613,7 @@ class _WaveNet(nn.Module):
             if g is not None:
                 cond_offset = i * 2 * self.hidden_channels
                 x_in = x_in + g[:, cond_offset: cond_offset + 2 * self.hidden_channels, :]
-            in_act = x_in[:, :self.hidden_channels, :] * torch.sigmoid(x_in[:, self.hidden_channels:, :])
+            in_act = torch.tanh(x_in[:, :self.hidden_channels, :]) * torch.sigmoid(x_in[:, self.hidden_channels:, :])
             res_skip = res_skip_l(in_act)
             if i < self.n_layers - 1:
                 x = (x + res_skip[:, :self.hidden_channels, :]) * x_mask
