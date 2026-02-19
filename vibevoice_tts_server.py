@@ -198,8 +198,9 @@ def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
             else torch.float16 if torch.cuda.is_available() \
             else torch.float32
 
+    # transformers ≥ 4.52 renamed torch_dtype → dtype; use the new name when available
     tv = Version(transformers.__version__)
-    dtype_kwarg = "dtype" if tv >= Version("4.56.0") else "torch_dtype"
+    dtype_kwarg = "dtype" if tv >= Version("4.52.0") else "torch_dtype"
 
     # ── Work around meta-tensor initialization ──────────────────────────
     # Newer transformers (≥4.52) unconditionally wraps model construction
