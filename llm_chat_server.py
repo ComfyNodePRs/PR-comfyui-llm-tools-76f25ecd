@@ -2,6 +2,9 @@
 Server-side API routes for the LLM Chat widget.
 Manages model loading and conversation state so the frontend
 can send messages without going through ComfyUI's queue.
+
+Inference uses streaming (Server-Sent Events) so the frontend
+can display tokens as they arrive and abort mid-generation.
 """
 
 import json
@@ -14,14 +17,11 @@ from server import PromptServer
 from aiohttp import web
 
 # ── lazy model loader ──────────────────────────────────────────────────────
-# We keep exactly one model loaded at a time, protected by a lock so
-# concurrent requests don't corrupt state.
-
 _lock = threading.Lock()
-_llm = None                 # Llama instance
-_llm_model_path = None      # which file is loaded
-_llm_ctx = None             # context length it was loaded with
-_llm_gpu = None             # gpu_layers it was loaded with
+_llm = None
+_llm_model_path = None
+_llm_ctx = None
+_llm_gpu = None
 
 
 def _load_model(model_rel, context_length, gpu_layers):
@@ -38,18 +38,22 @@ def _load_model(model_rel, context_length, gpu_layers):
     ):
         return _llm
 
-    # New model or changed params → evict
     _unload_model()
 
     from llama_cpp import Llama
 
     print(f"[LLM-Chat] Loading {model_rel}  ctx={context_length}  gpu={gpu_layers}")
-    _llm = Llama(
-        model_path=model_path,
-        n_ctx=context_length,
-        n_gpu_layers=gpu_layers,
-        verbose=False,
-    )
+    try:
+        _llm = Llama(
+            model_path=model_path,
+            n_ctx=context_length,
+            n_gpu_layers=gpu_layers,
+            verbose=True,
+        )
+    except Exception as exc:
+        _llm = None
+        print(f"[LLM-Chat] FAILED to load model: {exc}")
+        raise
     _llm_model_path = model_path
     _llm_ctx = context_length
     _llm_gpu = gpu_layers
@@ -87,19 +91,13 @@ async def llm_chat_models(request):
 @routes.post("/llm_chat/send")
 async def llm_chat_send(request):
     """
-    Send a message and get a response.
+    Stream a chat response via Server-Sent Events.
+    The frontend can abort the fetch to cancel generation.
 
-    Expected JSON body:
-    {
-        "model":          "GGUF/dolphin3.0-llama3.2-1b-q4_k_m.gguf",
-        "messages":       [ {"role":"system","content":"..."}, {"role":"user","content":"..."} ],
-        "max_tokens":     512,
-        "temperature":    0.7,
-        "top_p":          0.9,
-        "context_length": 2048,
-        "gpu_layers":     -1,
-        "seed":           0
-    }
+    Sends events:
+      data: {"token": "..."}        – each generated token
+      data: {"done": true, ...}     – final message with stats
+      data: {"error": "..."}        – on failure
     """
     try:
         data = await request.json()
@@ -120,41 +118,117 @@ async def llm_chat_send(request):
     if not messages:
         return web.json_response({"error": "No messages provided"}, status=400)
 
-    def _do_inference():
+    # Prepare SSE response
+    resp = web.StreamResponse(
+        status=200,
+        reason="OK",
+        headers={
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+        },
+    )
+    await resp.prepare(request)
+
+    import asyncio
+
+    def _generate():
+        """Run in thread — yields (token_text) or raises."""
         with _lock:
             llm = _load_model(model, context_length, gpu_layers)
-            start = time.perf_counter()
-            result = llm.create_chat_completion(
+            stream = llm.create_chat_completion(
                 messages=messages,
                 max_tokens=max_tokens,
                 temperature=temperature,
                 top_p=top_p,
                 seed=seed if seed != 0 else None,
+                stream=True,
             )
-            elapsed = time.perf_counter() - start
-            return result, elapsed
+            for chunk in stream:
+                delta = chunk.get("choices", [{}])[0].get("delta", {})
+                token = delta.get("content")
+                if token:
+                    yield token
 
-    # Run in thread to avoid blocking the event loop
-    import asyncio
     loop = asyncio.get_event_loop()
-    result, elapsed = await loop.run_in_executor(None, _do_inference)
+    full_text = []
+    start = time.perf_counter()
+    cancelled = False
 
-    response_text = ""
-    if result and "choices" in result and len(result["choices"]) > 0:
-        response_text = result["choices"][0].get("message", {}).get("content", "")
+    try:
+        # We run the blocking generator in a thread but consume it
+        # one token at a time so we can detect client disconnect.
+        import queue
 
-    usage = result.get("usage", {})
-    print(
-        f"[LLM-Chat] {elapsed:.1f}s | "
-        f"prompt={usage.get('prompt_tokens','?')} "
-        f"completion={usage.get('completion_tokens','?')}"
-    )
+        q = queue.Queue()
+        _DONE = object()
+        _error_holder = [None]
 
-    return web.json_response({
-        "response": response_text,
-        "usage": usage,
-        "elapsed": round(elapsed, 2),
-    })
+        def _producer():
+            try:
+                for tok in _generate():
+                    q.put(tok)
+            except Exception as exc:
+                _error_holder[0] = exc
+            finally:
+                q.put(_DONE)
+
+        thread = threading.Thread(target=_producer, daemon=True)
+        thread.start()
+
+        while True:
+            # Non-blocking poll so we can check for client disconnect
+            tok = await loop.run_in_executor(None, lambda: q.get(timeout=0.5))
+            if tok is _DONE:
+                break
+
+            full_text.append(tok)
+            sse = f"data: {json.dumps({'token': tok})}\n\n"
+            try:
+                await resp.write(sse.encode("utf-8"))
+            except (ConnectionResetError, ConnectionAbortedError):
+                cancelled = True
+                break
+
+    except Exception as exc:
+        # queue.get timeout just means no token yet — loop again
+        # But if the generator raised, _error_holder has it
+        if isinstance(exc, queue.Empty):
+            pass
+
+    # Drain remaining tokens if we broke out early
+    if cancelled:
+        # Let the thread finish naturally (it will end when the generator is done)
+        print("[LLM-Chat] Client cancelled generation")
+
+    # Check for generator errors
+    if not cancelled and _error_holder[0] is not None:
+        err_msg = str(_error_holder[0])
+        try:
+            sse = f"data: {json.dumps({'error': err_msg})}\n\n"
+            await resp.write(sse.encode("utf-8"))
+        except Exception:
+            pass
+    elif not cancelled:
+        elapsed = time.perf_counter() - start
+        done_msg = {
+            "done": True,
+            "response": "".join(full_text),
+            "elapsed": round(elapsed, 2),
+            "tokens": len(full_text),
+        }
+        print(
+            f"[LLM-Chat] {elapsed:.1f}s | "
+            f"tokens={len(full_text)}"
+        )
+        try:
+            sse = f"data: {json.dumps(done_msg)}\n\n"
+            await resp.write(sse.encode("utf-8"))
+        except Exception:
+            pass
+
+    await resp.write_eof()
+    return resp
 
 
 @routes.post("/llm_chat/unload")
