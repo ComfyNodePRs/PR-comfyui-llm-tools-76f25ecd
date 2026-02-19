@@ -4,6 +4,17 @@ llama-cpp-python
 # kokoro-onnx>=0.4.0
 # onnxruntime
 
+# ── VibeVoice TTS (Microsoft, LLM-based, ~2GB for 0.5B realtime model) ────────
+# Auto-installed by install.py (run by ComfyUI Manager on node install/update).
+# Manual install:
+#   pip install git+https://github.com/FushionHub/VibeVoice.git --no-deps
+#   pip install av aiortc pyee dnspython ifaddr pylibsrtp pyopenssl
+#
+# NOTE: Microsoft's original repo was taken down; FushionHub/VibeVoice is the
+# maintained fork with an identical API. Using --no-deps prevents it from
+# downgrading transformers or other packages already installed.
+# packaging  (used by vibevoice_tts_server for version checks — usually present)
+
 # ── RVC voice conversion (Python 3.13-compatible, no fairseq, no librosa) ────
 # These replace the broken rvc-python package (which requires fairseq==0.12.2
 # and numpy<=1.23.5, both incompatible with Python 3.13).

@@ -3,7 +3,7 @@ import { app } from "/scripts/app.js";
 /* ────────────────────────────────────────────────────────────────────────
    LLM Chat Widget – interactive chat panel embedded in a ComfyUI node.
    Uses SSE streaming so tokens appear live and generation is cancellable.
-   Optionally supports Kokoro TTS (auto-detected at startup).
+   Optionally supports Kokoro TTS and/or VibeVoice TTS (auto-detected at startup).
    ──────────────────────────────────────────────────────────────────────── */
 
 const CSS = `
@@ -233,7 +233,9 @@ function createChatWidget(node) {
     let abortController = null; // for cancelling fetch
     let currentAudio = null;    // currently playing Audio object
     let currentSpeakBtn = null; // speak button that's currently active
-    let ttsAvailable = false;   // set to true after server probe succeeds
+    let ttsAvailable = false;   // set to true after at least one TTS server probe succeeds
+    let kokoroAvailable  = false;
+    let vibevoiceAvailable = false;
 
     // ── TTS sentence queue state ─────────────────────────────────────────
     // sentenceQueue: array of sentence strings waiting to be fetched/played
@@ -287,6 +289,8 @@ function createChatWidget(node) {
     const LS_MODE    = "llm_chat_tts_mode";
     const LS_SPEED   = "llm_chat_tts_speed";
     const LS_PITCH   = "llm_chat_rvc_pitch";
+    const LS_ENGINE  = "llm_chat_tts_engine";   // "kokoro" | "vibevoice"
+    const LS_VVMODEL = "llm_chat_vv_model";     // VibeVoice model name
 
     // TTS controls (hidden until detected)
     const ttsLabel = document.createElement("span");
@@ -310,6 +314,33 @@ function createChatWidget(node) {
     if (savedMode) ttsModeSelect.value = savedMode;
     ttsModeSelect.addEventListener("change", () => {
         localStorage.setItem(LS_MODE, ttsModeSelect.value);
+    });
+
+    // ── TTS engine selector ──────────────────────────────────────────────
+    const engineSelect = document.createElement("select");
+    engineSelect.title = "TTS engine";
+    engineSelect.style.display = "none";
+    for (const [val, label] of [["kokoro", "Kokoro"], ["vibevoice", "VibeVoice"]]) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = label;
+        engineSelect.appendChild(opt);
+    }
+    const savedEngine = localStorage.getItem(LS_ENGINE) || "kokoro";
+    engineSelect.value = savedEngine;
+    engineSelect.addEventListener("change", () => {
+        localStorage.setItem(LS_ENGINE, engineSelect.value);
+        _applyEngineVisibility();
+    });
+
+    // ── VibeVoice model selector ─────────────────────────────────────────
+    const vvModelSelect = document.createElement("select");
+    vvModelSelect.title = "VibeVoice model";
+    vvModelSelect.style.display = "none";
+    // Placeholder populated after probe
+    const savedVvModel = localStorage.getItem(LS_VVMODEL) || "vibevoice-realtime-0.5B";
+    vvModelSelect.addEventListener("change", () => {
+        localStorage.setItem(LS_VVMODEL, vvModelSelect.value);
     });
 
     // ── Base voice selector (Kokoro voices) ─────────────────────────────
@@ -400,16 +431,16 @@ function createChatWidget(node) {
 
     const pitchInput = document.createElement("input");
     pitchInput.type = "number";
-    pitchInput.min = "-12";
-    pitchInput.max = "12";
+    pitchInput.min = "-24";
+    pitchInput.max = "24";
     pitchInput.step = "1";
     pitchInput.value = localStorage.getItem(LS_PITCH) || "0";
-    pitchInput.title = "RVC pitch shift in semitones (-12 to +12)";
+    pitchInput.title = "RVC pitch shift in semitones (-24 to +24)";
     pitchInput.style.display = "none";
     pitchInput.addEventListener("change", () => {
         let v = parseInt(pitchInput.value, 10);
         if (isNaN(v)) v = 0;
-        v = Math.max(-12, Math.min(12, v));
+        v = Math.max(-24, Math.min(24, v));
         pitchInput.value = v;
         localStorage.setItem(LS_PITCH, pitchInput.value);
     });
@@ -422,7 +453,9 @@ function createChatWidget(node) {
     toolbar.appendChild(unloadBtn);
     toolbar.appendChild(ttsLabel);
     toolbar.appendChild(ttsModeSelect);
-    toolbar.appendChild(voiceSelect);
+    toolbar.appendChild(engineSelect);
+    toolbar.appendChild(voiceSelect);      // Kokoro voice (shown when engine=kokoro)
+    toolbar.appendChild(vvModelSelect);   // VibeVoice model (shown when engine=vibevoice)
     toolbar.appendChild(rvcLabel);
     toolbar.appendChild(rvcSelect);
     toolbar.appendChild(speedLabel);
@@ -434,7 +467,49 @@ function createChatWidget(node) {
     root.appendChild(inputArea);
     root.appendChild(toolbar);
 
-    // ── Probe for TTS availability + load RVC models ──────────────────────
+    // ── Helper: show/hide Kokoro vs VibeVoice controls based on engine ────
+    function _applyEngineVisibility() {
+        const isVV = engineSelect.value === "vibevoice";
+        voiceSelect.style.display   = (!isVV && kokoroAvailable)    ? "" : "none";
+        vvModelSelect.style.display = (isVV  && vibevoiceAvailable) ? "" : "none";
+    }
+
+    // ── Shared setup once at least one TTS engine is available ───────────
+    function _onFirstTTSAvailable() {
+        if (ttsAvailable) return; // already done
+        ttsAvailable = true;
+        ttsLabel.style.display    = "";
+        ttsModeSelect.style.display = "";
+        speedLabel.style.display  = "";
+        speedInput.style.display  = "";
+        msgArea.querySelectorAll(".llm-speak-btn").forEach(b => b.style.display = "");
+    }
+
+    // ── Populate RVC models (shared between both engines) ─────────────────
+    function _populateRvcModels(rvcModels) {
+        if (!rvcModels || rvcModels.length === 0) return;
+        // Avoid duplicates if both engines return the same list
+        const existing = new Set(Array.from(rvcSelect.options).map(o => o.value));
+        for (const stem of rvcModels) {
+            if (!existing.has(stem)) {
+                const opt = document.createElement("option");
+                opt.value = stem;
+                opt.textContent = stem;
+                rvcSelect.appendChild(opt);
+                existing.add(stem);
+            }
+        }
+        rvcLabel.style.display  = "";
+        rvcSelect.style.display = "";
+        pitchLabel.style.display = "";
+        pitchInput.style.display = "";
+        // Restore saved RVC model
+        const allRvcValues = Array.from(rvcSelect.options).map(o => o.value);
+        if (allRvcValues.includes(savedRvc)) rvcSelect.value = savedRvc;
+        else rvcSelect.value = "";
+    }
+
+    // ── Probe Kokoro TTS ──────────────────────────────────────────────────
     fetch("/kokoro_tts/voices").then(r => {
         if (!r.ok) {
             console.log("[LLM-Chat] Kokoro TTS not available (server returned " + r.status + ")");
@@ -443,51 +518,69 @@ function createChatWidget(node) {
         return r.json();
     }).then(data => {
         if (!data) return;
-        ttsAvailable = true;
-        ttsLabel.style.display = "";
-        ttsModeSelect.style.display = "";
-        voiceSelect.style.display = "";
-        speedLabel.style.display = "";
-        speedInput.style.display = "";
-        msgArea.querySelectorAll(".llm-speak-btn").forEach(b => {
-            b.style.display = "";
-        });
+        kokoroAvailable = true;
+        _onFirstTTSAvailable();
+
+        // Show engine selector (may already be visible if VibeVoice loaded first)
+        engineSelect.style.display = "";
 
         // Restore saved base voice
         const allVoiceValues = Array.from(voiceSelect.options).map(o => o.value);
-        if (allVoiceValues.includes(savedVoice)) {
-            voiceSelect.value = savedVoice;
-        } else {
-            voiceSelect.value = "af_heart";
-        }
+        voiceSelect.value = allVoiceValues.includes(savedVoice) ? savedVoice : "af_heart";
 
-        // Populate RVC dropdown from server response
-        const rvcModels = data.rvc_models || [];
-        if (rvcModels.length > 0) {
-            rvcLabel.style.display = "";
-            rvcSelect.style.display = "";
-            pitchLabel.style.display = "";
-            pitchInput.style.display = "";
-            for (const stem of rvcModels) {
-                const opt = document.createElement("option");
-                opt.value = stem;
-                opt.textContent = stem;
-                rvcSelect.appendChild(opt);
-            }
-            // Restore saved RVC model
-            const allRvcValues = Array.from(rvcSelect.options).map(o => o.value);
-            if (allRvcValues.includes(savedRvc)) {
-                rvcSelect.value = savedRvc;
-            } else {
-                rvcSelect.value = "";
-            }
-        }
+        _populateRvcModels(data.rvc_models || []);
+        _applyEngineVisibility();
 
-        const rvcNote = rvcModels.length > 0
-            ? ` + ${rvcModels.length} RVC model(s)` : "";
-        console.log("[LLM-Chat] Kokoro TTS detected and enabled" + rvcNote);
+        const rvcNote = (data.rvc_models || []).length > 0
+            ? ` + ${data.rvc_models.length} RVC model(s)` : "";
+        console.log("[LLM-Chat] Kokoro TTS detected" + rvcNote);
     }).catch(() => {
         console.log("[LLM-Chat] Kokoro TTS not available (endpoint not found)");
+    });
+
+    // ── Probe VibeVoice TTS ───────────────────────────────────────────────
+    fetch("/vibevoice_tts/voices").then(r => {
+        if (!r.ok) {
+            console.log("[LLM-Chat] VibeVoice TTS not available (server returned " + r.status + ")");
+            return null;
+        }
+        return r.json();
+    }).then(data => {
+        if (!data) return;
+        vibevoiceAvailable = true;
+        _onFirstTTSAvailable();
+
+        // Show engine selector
+        engineSelect.style.display = "";
+
+        // Populate VibeVoice model dropdown
+        const models = data.models || [];
+        for (const m of models) {
+            const opt = document.createElement("option");
+            opt.value = m.name;
+            // Show local badge and size
+            const localTag = m.local ? "" : " (download)";
+            opt.textContent = `${m.name}${localTag}`;
+            opt.title = `${m.description} — ${m.size}`;
+            vvModelSelect.appendChild(opt);
+        }
+        // Restore saved model or pick the first available
+        const allVvValues = Array.from(vvModelSelect.options).map(o => o.value);
+        if (allVvValues.includes(savedVvModel)) vvModelSelect.value = savedVvModel;
+        else if (allVvValues.length > 0) vvModelSelect.value = allVvValues[0];
+
+        // If no Kokoro but VibeVoice present, default to VibeVoice
+        if (!kokoroAvailable && engineSelect.value === "kokoro") {
+            engineSelect.value = "vibevoice";
+            localStorage.setItem(LS_ENGINE, "vibevoice");
+        }
+
+        _populateRvcModels(data.rvc_models || []);
+        _applyEngineVisibility();
+
+        console.log(`[LLM-Chat] VibeVoice TTS detected (${models.length} model(s))`);
+    }).catch(() => {
+        console.log("[LLM-Chat] VibeVoice TTS not available (endpoint not found)");
     });
 
     // ── helpers ──────────────────────────────────────────────────────────
@@ -574,13 +667,15 @@ function createChatWidget(node) {
     // ── voice / language resolution ──────────────────────────────────────
 
     /**
-     * Returns { kokoroVoice, rvcModel, langCode } from the two dropdowns.
-     * Base voice is always the Kokoro voice; RVC is applied on top (or "").
+     * Returns { engine, kokoroVoice, vvModel, rvcModel, langCode }.
+     * engine: "kokoro" | "vibevoice"
      */
     function resolveVoice() {
-        const kokoroVoice = voiceSelect.value || "af_heart";
-        const rvcModel    = rvcSelect.value || "";
-        return { kokoroVoice, rvcModel, langCode: getLangCode(kokoroVoice) };
+        const engine      = engineSelect.value || "kokoro";
+        const kokoroVoice = voiceSelect.value  || "af_heart";
+        const vvModel     = vvModelSelect.value || "vibevoice-realtime-0.5B";
+        const rvcModel    = rvcSelect.value     || "";
+        return { engine, kokoroVoice, vvModel, rvcModel, langCode: getLangCode(kokoroVoice) };
     }
 
     function getLangCode(voice) {
@@ -599,23 +694,39 @@ function createChatWidget(node) {
         return langMap[prefix] || "en-us";
     }
 
-    /** Fetch a WAV blob for the given text from the TTS server. */
+    /** Fetch a WAV blob for the given text from the active TTS engine. */
     async function fetchTTSBlob(text) {
-        const { kokoroVoice, rvcModel, langCode } = resolveVoice();
+        const { engine, kokoroVoice, vvModel, rvcModel, langCode } = resolveVoice();
         const speed = parseFloat(speedInput.value) || 1.0;
         const pitch = parseInt(pitchInput.value, 10) || 0;
-        const body = {
-            text:     text.trim(),
-            voice:    kokoroVoice,
-            language: langCode,
-            speed:    speed,
-        };
+
+        let endpoint, body;
+
+        if (engine === "vibevoice") {
+            endpoint = "/vibevoice_tts/speak";
+            body = {
+                text:  text.trim(),
+                model: vvModel,
+                speed: speed,   // passed through for informational purposes; VibeVoice
+                                // does not have a native speed param, but we keep it
+                                // in the body so the server can log it.
+            };
+        } else {
+            endpoint = "/kokoro_tts/speak";
+            body = {
+                text:     text.trim(),
+                voice:    kokoroVoice,
+                language: langCode,
+                speed:    speed,
+            };
+        }
+
         if (rvcModel) {
             body.rvc_model = rvcModel;
             body.rvc_pitch = pitch;
         }
 
-        const resp = await fetch("/kokoro_tts/speak", {
+        const resp = await fetch(endpoint, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(body),
@@ -1036,6 +1147,14 @@ function createChatWidget(node) {
         stopSpeaking();
         try {
             await fetch("/llm_chat/unload", { method: "POST" });
+        } catch (_) {}
+        // Also unload the active TTS engine to free GPU memory
+        try {
+            const engine = engineSelect.value || "kokoro";
+            const ttsUnloadUrl = engine === "vibevoice"
+                ? "/vibevoice_tts/unload"
+                : "/kokoro_tts/unload";
+            await fetch(ttsUnloadUrl, { method: "POST" });
         } catch (_) {}
     });
 

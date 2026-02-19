@@ -36,6 +36,21 @@ except Exception as e:
     import traceback
     traceback.print_exc()
 
+# ── Optional: VibeVoice TTS (auto-installed by install.py via ComfyUI Manager) ─
+# Manual install: pip install git+https://github.com/FushionHub/VibeVoice.git --no-deps
+# The server registers routes lazily — the model is only loaded on first /speak request.
+try:
+    import vibevoice  # noqa: F401  (probe availability)
+    from . import vibevoice_tts_server  # noqa: F401
+    print("[LLM-Tools] VibeVoice TTS enabled")
+except ImportError:
+    print("[LLM-Tools] VibeVoice TTS not available — run install.py or:")
+    print("[LLM-Tools]   pip install git+https://github.com/FushionHub/VibeVoice.git --no-deps")
+except Exception as e:
+    print(f"[LLM-Tools] VibeVoice TTS failed to load: {e}")
+    import traceback
+    traceback.print_exc()
+
 WEB_DIRECTORY = "./web"
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]

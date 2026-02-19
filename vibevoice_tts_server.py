@@ -1,0 +1,513 @@
+"""
+Server-side API routes for VibeVoice TTS in the LLM Chat widget.
+
+VibeVoice is Microsoft's LLM-based real-time TTS system (Qwen2.5 backbone +
+diffusion head). The 0.5B realtime model is single-speaker; the 1.5B and 7B
+models support voice cloning from a reference audio.
+
+Install:
+    git clone https://github.com/microsoft/VibeVoice.git
+    cd VibeVoice && pip install -e .[streamingtts]
+
+Model is loaded lazily on first request and cached between calls.
+
+Endpoints:
+  POST /vibevoice_tts/speak   - Generate audio from text, return WAV
+  POST /vibevoice_tts/unload  - Unload the model to free memory
+  GET  /vibevoice_tts/voices  - Returns available models / capabilities
+"""
+
+import io
+import os
+import gc
+import time
+import struct
+import threading
+import logging
+from pathlib import Path
+
+from aiohttp import web
+from server import PromptServer
+
+log = logging.getLogger("VibeVoice-TTS")
+
+_VIBEVOICE_INSTALL_URL = "git+https://github.com/FushionHub/VibeVoice.git"
+
+routes = PromptServer.instance.routes
+
+_vv_lock   = threading.Lock()
+_vv_model  = None
+_vv_proc   = None
+_vv_name   = None   # currently loaded model name
+
+# ── Model registry ─────────────────────────────────────────────────────────────
+# Minimal subset matching microsoft/VibeVoice-Realtime-0.5B and the two main
+# variants. We prefer the realtime 0.5B as a lightweight default.
+VIBEVOICE_MODELS = {
+    "vibevoice-realtime-0.5B": {
+        "repo":        "microsoft/VibeVoice-Realtime-0.5B",
+        "description": "Microsoft VibeVoice Realtime 0.5B — single speaker, ~200ms latency",
+        "size":        "2.0GB",
+        "speakers":    1,
+    },
+    "vibevoice-1.5B": {
+        "repo":        "microsoft/VibeVoice-1.5B",
+        "description": "Microsoft VibeVoice 1.5B — multi-speaker voice cloning",
+        "size":        "5.4GB",
+        "speakers":    4,
+    },
+}
+
+_MODELS_DIR_NAMES = ["TTS/vibevoice", "TTS/VibeVoice", "vibevoice", "VibeVoice"]
+
+
+def _find_local_model(model_name: str) -> str | None:
+    """Search ComfyUI model directories for a local copy of the model."""
+    try:
+        import folder_paths
+        search_dirs = folder_paths.get_folder_paths("checkpoints") + \
+                      folder_paths.get_folder_paths("diffusers")
+    except Exception:
+        search_dirs = []
+
+    # Also check the standard ComfyUI models/ tree
+    try:
+        base = Path(folder_paths.base_path) / "models"
+        for sub in _MODELS_DIR_NAMES:
+            d = base / sub / model_name
+            if d.is_dir() and (d / "config.json").exists():
+                return str(d)
+    except Exception:
+        pass
+
+    for d in search_dirs:
+        candidate = Path(d) / model_name
+        if candidate.is_dir() and (candidate / "config.json").exists():
+            return str(candidate)
+
+    return None
+
+
+def _scan_local_models() -> list[str]:
+    """Return list of locally installed VibeVoice model names."""
+    found = []
+    try:
+        import folder_paths
+        base = Path(folder_paths.base_path) / "models"
+        for sub in _MODELS_DIR_NAMES:
+            d = base / sub
+            if d.is_dir():
+                for child in d.iterdir():
+                    if child.is_dir() and (child / "config.json").exists():
+                        found.append(child.name)
+    except Exception:
+        pass
+    return found
+
+
+def _resolve_model_path(model_name: str) -> str:
+    """Return local path or HuggingFace repo ID for the given model name."""
+    local = _find_local_model(model_name)
+    if local:
+        return local
+    info = VIBEVOICE_MODELS.get(model_name)
+    if info:
+        return info["repo"]
+    # Treat as a raw HF repo ID
+    return model_name
+
+
+# ── Compatibility patches for newer transformers versions ──────────────────────
+
+def _apply_transformers_patches():
+    """
+    Apply the same compatibility patches that TTS-Audio-Suite uses to handle
+    API changes in transformers > 4.51.3. Safe to call multiple times.
+    """
+    try:
+        import transformers
+        from packaging.version import Version
+        tv = Version(transformers.__version__)
+
+        # Patch 1: num_hidden_layers missing from VibeVoiceConfig
+        try:
+            from vibevoice.modular.modular_vibevoice_config import VibeVoiceConfig
+            if not hasattr(VibeVoiceConfig, "_patched_num_hidden_layers"):
+                _orig_init = VibeVoiceConfig.__init__
+                def _patched_init(self, *args, **kwargs):
+                    _orig_init(self, *args, **kwargs)
+                    if not hasattr(self, "num_hidden_layers"):
+                        dc = getattr(self, "decoder_config", None)
+                        if dc:
+                            self.num_hidden_layers = getattr(dc, "num_hidden_layers", 24)
+                VibeVoiceConfig.__init__ = _patched_init
+                VibeVoiceConfig._patched_num_hidden_layers = True
+        except Exception:
+            pass
+
+        # Patch 2: _prepare_cache_for_generation signature change in 4.56+
+        if tv >= Version("4.56.0"):
+            try:
+                from transformers.generation import utils as gen_utils
+                _orig_prepare = gen_utils.GenerationMixin._prepare_cache_for_generation
+                import inspect
+                sig = inspect.signature(_orig_prepare)
+                params = list(sig.parameters.keys())
+                if "assistant_model" in params:
+                    def _patched_prepare(self, generation_config, tokenizer,
+                                         assistant_model, input_ids, attributes_to_cache, model_kwargs):
+                        return _orig_prepare(self, generation_config, tokenizer,
+                                              input_ids, attributes_to_cache, model_kwargs)
+                    gen_utils.GenerationMixin._prepare_cache_for_generation = _patched_prepare
+            except Exception:
+                pass
+
+    except ImportError:
+        pass
+
+
+# ── Model load / unload ────────────────────────────────────────────────────────
+
+def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
+    """Load VibeVoice model and processor. Must be called inside _vv_lock."""
+    global _vv_model, _vv_proc, _vv_name
+
+    if _vv_model is not None and _vv_name == model_name:
+        return  # already loaded
+
+    # Unload previous model first
+    if _vv_model is not None:
+        _unload_model()
+
+    _apply_transformers_patches()
+
+    from vibevoice.modular.modeling_vibevoice_inference import (
+        VibeVoiceForConditionalGenerationInference,
+    )
+    from vibevoice.processor.vibevoice_processor import VibeVoiceProcessor
+
+    import torch
+    from packaging.version import Version
+    import transformers
+
+    model_path = _resolve_model_path(model_name)
+    log.info(f"Loading VibeVoice model: {model_name} from {model_path}")
+    t0 = time.perf_counter()
+
+    dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() \
+            else torch.float16 if torch.cuda.is_available() \
+            else torch.float32
+
+    tv = Version(transformers.__version__)
+    dtype_kwarg = "dtype" if tv >= Version("4.56.0") else "torch_dtype"
+
+    model_kwargs = {
+        "trust_remote_code": True,
+        dtype_kwarg: dtype,
+        "low_cpu_mem_usage": True,
+    }
+    if torch.cuda.is_available():
+        model_kwargs["device_map"] = "cuda"
+
+    _vv_model = VibeVoiceForConditionalGenerationInference.from_pretrained(
+        model_path, **model_kwargs
+    )
+    _vv_model.eval()
+
+    # Load processor — try from model path first, fall back to from_pretrained
+    try:
+        _vv_proc = VibeVoiceProcessor.from_pretrained(model_path, trust_remote_code=True)
+    except Exception:
+        _vv_proc = VibeVoiceProcessor.from_pretrained(
+            VIBEVOICE_MODELS.get(model_name, {}).get("repo", model_path),
+            trust_remote_code=True,
+        )
+
+    _vv_name = model_name
+    elapsed = time.perf_counter() - t0
+    log.info(f"VibeVoice loaded in {elapsed:.1f}s")
+
+
+def _unload_model():
+    global _vv_model, _vv_proc, _vv_name
+    if _vv_model is not None:
+        try:
+            _vv_model.cpu()
+        except Exception:
+            pass
+        del _vv_model
+        _vv_model = None
+    if _vv_proc is not None:
+        del _vv_proc
+        _vv_proc = None
+    _vv_name = None
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def unload_vibevoice():
+    with _vv_lock:
+        _unload_model()
+
+
+# ── Inference ──────────────────────────────────────────────────────────────────
+
+def generate_speech(text: str,
+                    model_name: str = "vibevoice-realtime-0.5B",
+                    voice_ref: bytes | None = None,
+                    cfg_scale: float = 1.3,
+                    seed: int = 42,
+                    inference_steps: int = 20) -> tuple[bytes, int]:
+    """
+    Generate speech for `text` using VibeVoice.
+
+    Returns (wav_bytes, sample_rate).
+
+    voice_ref: raw WAV bytes of a reference speaker audio for voice cloning
+               (only meaningful on 1.5B / 7B models; ignored for 0.5B realtime).
+    """
+    import torch
+    import numpy as np
+
+    with _vv_lock:
+        _load_model(model_name)
+
+        # Prepare voice reference (may be None for zero-shot / single-speaker)
+        voice_np = None
+        if voice_ref:
+            try:
+                import soundfile as sf
+                buf = io.BytesIO(voice_ref)
+                audio, sr = sf.read(buf, dtype="float32")
+                if audio.ndim > 1:
+                    audio = audio.mean(axis=1)
+                # Resample to 24kHz if needed
+                if sr != 24000:
+                    from scipy.signal import resample_poly
+                    from math import gcd
+                    g = gcd(24000, sr)
+                    audio = resample_poly(audio, 24000 // g, sr // g).astype(np.float32)
+                # Normalize to -25 dBFS
+                rms = np.sqrt(np.mean(audio ** 2))
+                if rms > 1e-6:
+                    audio = audio * (10 ** (-25 / 20) / rms)
+                voice_np = audio
+            except Exception as e:
+                log.warning(f"Failed to process voice reference: {e}")
+
+        # Prepare inputs
+        inputs = _vv_proc(
+            [text],
+            voice_samples=[[voice_np]] if voice_np is not None else [None],
+            return_tensors="pt",
+            return_attention_mask=True,
+        )
+
+        device = next(_vv_model.parameters()).device
+        inputs = {k: v.to(device) if hasattr(v, "to") else v for k, v in inputs.items()}
+
+        # Set diffusion steps
+        try:
+            _vv_model.set_ddpm_inference_steps(num_steps=inference_steps)
+        except Exception:
+            pass
+
+        torch.manual_seed(seed)
+
+        generation_kwargs = {
+            "tokenizer":    _vv_proc.tokenizer,
+            "cfg_scale":    cfg_scale,
+            "bos_token_id": 151643,
+            "eos_token_id": _vv_proc.tokenizer.eos_token_id,
+            "pad_token_id": _vv_proc.tokenizer.eos_token_id,
+        }
+
+        with torch.no_grad():
+            output = _vv_model.generate(**inputs, **generation_kwargs)
+
+        # speech_outputs is a list of tensors
+        audio_tensor = torch.cat(output.speech_outputs, dim=-1)
+        audio_np = audio_tensor.squeeze().cpu().float().numpy()
+
+        sample_rate = 24000
+        wav_bytes = _write_wav_bytes(audio_np, sample_rate)
+        return wav_bytes, sample_rate
+
+
+# ── WAV encoder ────────────────────────────────────────────────────────────────
+
+def _write_wav_bytes(audio: "np.ndarray", sample_rate: int) -> bytes:
+    """Encode float32 [-1,1] numpy array as 16-bit PCM WAV bytes."""
+    import numpy as np
+    audio_int16 = np.clip(audio * 32767, -32768, 32767).astype(np.int16)
+    data = audio_int16.tobytes()
+    num_ch, bps = 1, 16
+    byte_rate   = sample_rate * num_ch * bps // 8
+    block_align = num_ch * bps // 8
+    buf = io.BytesIO()
+    buf.write(b"RIFF")
+    buf.write(struct.pack("<I", 36 + len(data)))
+    buf.write(b"WAVE")
+    buf.write(b"fmt ")
+    buf.write(struct.pack("<I", 16))
+    buf.write(struct.pack("<HH", 1, num_ch))
+    buf.write(struct.pack("<II", sample_rate, byte_rate))
+    buf.write(struct.pack("<HH", block_align, bps))
+    buf.write(b"data")
+    buf.write(struct.pack("<I", len(data)))
+    buf.write(data)
+    return buf.getvalue()
+
+
+# ── HTTP endpoints ─────────────────────────────────────────────────────────────
+
+@routes.get("/vibevoice_tts/voices")
+async def vibevoice_voices(request):
+    """Return available VibeVoice models (local installs + known remote models)."""
+    local = _scan_local_models()
+    models_info = []
+    # Include known models (mark whether local copy exists)
+    seen = set()
+    for name, info in VIBEVOICE_MODELS.items():
+        entry = {
+            "name":        name,
+            "description": info["description"],
+            "size":        info["size"],
+            "speakers":    info["speakers"],
+            "local":       name in local or bool(_find_local_model(name)),
+        }
+        models_info.append(entry)
+        seen.add(name)
+    # Also include any locally installed models not in our registry
+    for lname in local:
+        if lname not in seen:
+            models_info.append({
+                "name":        lname,
+                "description": "Local VibeVoice model",
+                "size":        "unknown",
+                "speakers":    1,
+                "local":       True,
+            })
+    return web.json_response({
+        "models":         models_info,
+        "current_model":  _vv_name,
+        "rvc_models":     _get_rvc_models(),
+    })
+
+
+@routes.post("/vibevoice_tts/speak")
+async def vibevoice_speak(request):
+    """
+    Generate speech from text using VibeVoice.
+
+    Request JSON:
+      text:             string   (required)
+      model:            string   (default "vibevoice-realtime-0.5B")
+      cfg_scale:        float    (default 1.3)
+      seed:             int      (default 42)
+      inference_steps:  int      (default 20)
+      rvc_model:        string   (optional — RVC post-processing)
+      rvc_pitch:        int      (optional — semitone shift, default 0)
+
+    Multipart with voice_ref audio file is also accepted for voice cloning.
+    """
+    import asyncio
+
+    # Support both JSON and multipart (for voice reference upload)
+    voice_ref_bytes = None
+    if request.content_type and "multipart" in request.content_type:
+        try:
+            reader = await request.multipart()
+            data = {}
+            async for field in reader:
+                if field.name == "voice_ref":
+                    voice_ref_bytes = await field.read()
+                else:
+                    data[field.name] = (await field.read()).decode()
+        except Exception as e:
+            return web.json_response({"error": f"Multipart parse error: {e}"}, status=400)
+    else:
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON"}, status=400)
+
+    text = data.get("text", "").strip()
+    if not text:
+        return web.json_response({"error": "No text provided"}, status=400)
+
+    model_name      = data.get("model", "vibevoice-realtime-0.5B")
+    cfg_scale       = float(data.get("cfg_scale", 1.3))
+    seed            = int(data.get("seed", 42))
+    inference_steps = int(data.get("inference_steps", 20))
+    rvc_model       = data.get("rvc_model", "").strip()
+    rvc_pitch       = int(data.get("rvc_pitch", 0))
+
+    loop = asyncio.get_event_loop()
+
+    def _generate():
+        t0 = time.perf_counter()
+        wav_bytes, sr = generate_speech(
+            text,
+            model_name=model_name,
+            voice_ref=voice_ref_bytes,
+            cfg_scale=cfg_scale,
+            seed=seed,
+            inference_steps=inference_steps,
+        )
+        elapsed = time.perf_counter() - t0
+        print(
+            f"[VibeVoice-TTS] {elapsed:.1f}s | "
+            f"model={model_name} | "
+            f"{len(text)} chars"
+        )
+        return wav_bytes
+
+    try:
+        wav_bytes = await loop.run_in_executor(None, _generate)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return web.json_response({"error": str(e)}, status=500)
+
+    # ── Optional RVC post-processing ──────────────────────────────────────
+    if rvc_model:
+        def _rvc_convert():
+            from .rvc_server import convert_with_rvc
+            return convert_with_rvc(wav_bytes, rvc_model, f0_up_key=rvc_pitch)
+
+        try:
+            wav_bytes = await loop.run_in_executor(None, _rvc_convert)
+        except RuntimeError as e:
+            print(f"[RVC] Skipped: {e}")
+        except Exception as e:
+            print(f"[RVC] Conversion failed: {e}")
+            return web.json_response({"error": f"RVC error: {e}"}, status=500)
+
+    return web.Response(
+        body=wav_bytes,
+        content_type="audio/wav",
+        headers={"Content-Length": str(len(wav_bytes))},
+    )
+
+
+@routes.post("/vibevoice_tts/unload")
+async def vibevoice_unload(request):
+    """Unload the VibeVoice model to free GPU memory."""
+    unload_vibevoice()
+    return web.json_response({"status": "unloaded"})
+
+
+# ── Helpers ────────────────────────────────────────────────────────────────────
+
+def _get_rvc_models() -> list:
+    try:
+        from .rvc_server import _scan_models
+        return _scan_models()
+    except Exception:
+        return []
