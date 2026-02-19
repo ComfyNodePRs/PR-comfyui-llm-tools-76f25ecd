@@ -318,6 +318,8 @@ class VC(FeatureExtractor):
             f0_raw = f0_raw[:p_len]
             if self.device == "mps":
                 f0_coarse = f0_coarse.astype(np.float32)
+            else:
+                f0_coarse = f0_coarse.astype(np.int64)
             pitch_t  = torch.from_numpy(f0_coarse).to(self.device).unsqueeze(0)
             pitchf_t = torch.from_numpy(f0_raw).to(self.device).unsqueeze(0)
 
