@@ -1,8 +1,8 @@
 import { app } from "/scripts/app.js";
 
 /* ────────────────────────────────────────────────────────────────────────
-   LLM Chat Widget – an interactive chat panel embedded in the node.
-   Talks directly to /llm_chat/send without going through ComfyUI's queue.
+   LLM Chat Widget – interactive chat panel embedded in a ComfyUI node.
+   Uses SSE streaming so tokens appear live and generation is cancellable.
    ──────────────────────────────────────────────────────────────────────── */
 
 const CSS = `
@@ -123,9 +123,15 @@ const CSS = `
     font-size: 13px;
     cursor: pointer;
     white-space: nowrap;
+    min-width: 54px;
 }
 .llm-chat-btn:hover { background: #3a6dbb; }
 .llm-chat-btn:disabled { background: #444; cursor: default; }
+
+.llm-chat-btn-stop {
+    background: #a03030;
+}
+.llm-chat-btn-stop:hover { background: #c04040; }
 
 /* ── toolbar ──────────────────────────────────────────────────────────── */
 .llm-chat-toolbar {
@@ -159,8 +165,9 @@ if (!document.getElementById("llm-chat-css")) {
 
 function createChatWidget(node) {
     // ── state ────────────────────────────────────────────────────────────
-    let messages = [];   // {role, content}
+    let messages = [];          // {role, content, meta?}
     let busy = false;
+    let abortController = null; // for cancelling fetch
 
     // ── DOM ──────────────────────────────────────────────────────────────
     const root = document.createElement("div");
@@ -179,7 +186,7 @@ function createChatWidget(node) {
 
     const inputBox = document.createElement("textarea");
     inputBox.className = "llm-chat-input";
-    inputBox.placeholder = "Type a message… (Shift+Enter for newline)";
+    inputBox.placeholder = "Type a message\u2026 (Shift+Enter for newline)";
     inputBox.rows = 1;
 
     const sendBtn = document.createElement("button");
@@ -216,6 +223,7 @@ function createChatWidget(node) {
         });
     }
 
+    /** Create a bubble element and insert it before the typing indicator. */
     function appendBubble(role, content, meta) {
         const div = document.createElement("div");
         div.className = `llm-msg llm-msg-${role}`;
@@ -228,26 +236,55 @@ function createChatWidget(node) {
         }
         msgArea.insertBefore(div, typing);
         scrollToBottom();
+        return div;
     }
 
+    /** Re-render all saved messages (used after clear). */
     function renderAllMessages() {
-        // remove all bubbles, keep typing indicator
         Array.from(msgArea.children).forEach(c => {
             if (c !== typing) msgArea.removeChild(c);
         });
         messages.forEach(m => appendBubble(m.role, m.content, m.meta || ""));
     }
 
-    // ── send logic ──────────────────────────────────────────────────────
+    function setUIBusy(isBusy) {
+        busy = isBusy;
+        if (isBusy) {
+            sendBtn.textContent = "Stop";
+            sendBtn.classList.add("llm-chat-btn-stop");
+            typing.style.display = "block";
+        } else {
+            sendBtn.textContent = "Send";
+            sendBtn.classList.remove("llm-chat-btn-stop");
+            sendBtn.disabled = false;
+            typing.style.display = "none";
+        }
+        scrollToBottom();
+    }
+
+    // ── send / stop logic ───────────────────────────────────────────────
+
+    function stopGeneration() {
+        if (abortController) {
+            abortController.abort();
+            abortController = null;
+        }
+    }
 
     async function send() {
         const text = inputBox.value.trim();
-        if (!text || busy) return;
+        if (!text) return;
+
+        // If already generating → stop
+        if (busy) {
+            stopGeneration();
+            return;
+        }
 
         const model = getWidgetValue("model");
         if (!model) { alert("Select a model first."); return; }
 
-        // add system prompt on first message
+        // Add system prompt on first message
         if (messages.length === 0) {
             const sys = getWidgetValue("system_prompt") || "";
             if (sys.trim()) {
@@ -261,10 +298,13 @@ function createChatWidget(node) {
         inputBox.value = "";
         inputBox.style.height = "36px";
 
-        busy = true;
-        sendBtn.disabled = true;
-        typing.style.display = "block";
-        scrollToBottom();
+        setUIBusy(true);
+
+        // Create a bubble for the assistant response that we'll stream into
+        const assistantBubble = appendBubble("assistant", "");
+        let fullText = "";
+
+        abortController = new AbortController();
 
         try {
             const resp = await fetch("/llm_chat/send", {
@@ -280,22 +320,71 @@ function createChatWidget(node) {
                     gpu_layers:     getWidgetValue("gpu_layers")     ?? -1,
                     seed:           getWidgetValue("seed")           ?? 0,
                 }),
+                signal: abortController.signal,
             });
 
-            const data = await resp.json();
-            if (data.error) throw new Error(data.error);
+            const reader = resp.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = "";
 
-            const meta = `${data.elapsed}s · ${data.usage?.completion_tokens ?? "?"} tokens`;
-            messages.push({ role: "assistant", content: data.response, meta });
-            appendBubble("assistant", data.response, meta);
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+
+                buffer += decoder.decode(value, { stream: true });
+
+                // Parse SSE lines
+                const lines = buffer.split("\n");
+                buffer = lines.pop(); // keep incomplete line in buffer
+
+                for (const line of lines) {
+                    if (!line.startsWith("data: ")) continue;
+                    const jsonStr = line.slice(6);
+                    let event;
+                    try { event = JSON.parse(jsonStr); } catch { continue; }
+
+                    if (event.token) {
+                        fullText += event.token;
+                        assistantBubble.textContent = fullText;
+                        scrollToBottom();
+                    } else if (event.error) {
+                        throw new Error(event.error);
+                    } else if (event.done) {
+                        // Final stats
+                        const meta = `${event.elapsed}s \u00b7 ${event.tokens} tokens`;
+                        const metaEl = document.createElement("div");
+                        metaEl.className = "llm-msg-meta";
+                        metaEl.textContent = meta;
+                        assistantBubble.appendChild(metaEl);
+                        messages.push({ role: "assistant", content: fullText, meta });
+                    }
+                }
+            }
+
+            // If stream ended without a "done" event, still save the text
+            if (fullText && !messages.find(m => m === messages[messages.length - 1] && m.role === "assistant")) {
+                messages.push({ role: "assistant", content: fullText });
+            }
 
         } catch (err) {
-            const errMsg = `Error: ${err.message}`;
-            appendBubble("system", errMsg);
+            if (err.name === "AbortError") {
+                // User cancelled — save partial response if any
+                if (fullText) {
+                    const metaEl = document.createElement("div");
+                    metaEl.className = "llm-msg-meta";
+                    metaEl.textContent = "stopped";
+                    assistantBubble.appendChild(metaEl);
+                    messages.push({ role: "assistant", content: fullText, meta: "stopped" });
+                } else {
+                    assistantBubble.remove();
+                }
+            } else {
+                assistantBubble.remove();
+                appendBubble("system", `Error: ${err.message}`);
+            }
         } finally {
-            busy = false;
-            sendBtn.disabled = false;
-            typing.style.display = "none";
+            abortController = null;
+            setUIBusy(false);
         }
     }
 
@@ -318,16 +407,18 @@ function createChatWidget(node) {
     });
 
     // prevent graph keyboard shortcuts when typing
-    inputBox.addEventListener("keydown", (e) => { e.stopPropagation(); });
-    inputBox.addEventListener("keyup",   (e) => { e.stopPropagation(); });
+    inputBox.addEventListener("keydown",  (e) => { e.stopPropagation(); });
+    inputBox.addEventListener("keyup",    (e) => { e.stopPropagation(); });
     inputBox.addEventListener("keypress", (e) => { e.stopPropagation(); });
 
     clearBtn.addEventListener("click", () => {
+        if (busy) stopGeneration();
         messages = [];
         renderAllMessages();
     });
 
     unloadBtn.addEventListener("click", async () => {
+        if (busy) stopGeneration();
         try {
             await fetch("/llm_chat/unload", { method: "POST" });
         } catch (_) {}
@@ -340,7 +431,6 @@ function createChatWidget(node) {
         hideOnZoom: false,
     });
 
-    // size the node
     node.size = [420, 620];
     widget.computeSize = () => [420, 440];
 
@@ -367,7 +457,6 @@ app.registerExtension({
 
     nodeCreated(node) {
         if (node.comfyClass !== "LLMChatNode") return;
-        // theme
         node.color = "#1e3a5f";
         node.bgcolor = "#1a1a2e";
     },
