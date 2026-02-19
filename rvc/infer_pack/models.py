@@ -169,7 +169,7 @@ class SineGen(nn.Module):
         return uv
 
     def forward(self, f0, upp):
-        f0 = f0[:, None].transpose(1, 2)  # (B, 1, T)
+        f0 = f0[:, None]  # (B, T) → (B, 1, T)
         B, _, T = f0.shape
         uv = self._f02uv(f0)
         uv = F.interpolate(uv, scale_factor=float(upp), mode="nearest")
