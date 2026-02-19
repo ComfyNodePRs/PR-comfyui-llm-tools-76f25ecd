@@ -195,6 +195,26 @@ const CSS = `
     font-size: 10px;
     margin-left: 4px;
 }
+
+.llm-chat-toolbar input[type="number"] {
+    background: #2a2a3e;
+    color: #aaa;
+    border: 1px solid #444;
+    border-radius: 4px;
+    padding: 2px 4px;
+    font-size: 11px;
+    outline: none;
+    width: 48px;
+    text-align: center;
+    -moz-appearance: textfield;
+}
+.llm-chat-toolbar input[type="number"]::-webkit-inner-spin-button,
+.llm-chat-toolbar input[type="number"]::-webkit-outer-spin-button {
+    opacity: 1;
+    height: 16px;
+}
+.llm-chat-toolbar input[type="number"]:hover { background: #3a3a55; color: #ddd; }
+.llm-chat-toolbar input[type="number"]:focus { border-color: #5588cc; }
 `;
 
 // inject CSS once
@@ -265,6 +285,8 @@ function createChatWidget(node) {
     const LS_VOICE   = "llm_chat_tts_voice";
     const LS_RVC     = "llm_chat_rvc_model";
     const LS_MODE    = "llm_chat_tts_mode";
+    const LS_SPEED   = "llm_chat_tts_speed";
+    const LS_PITCH   = "llm_chat_rvc_pitch";
 
     // TTS controls (hidden until detected)
     const ttsLabel = document.createElement("span");
@@ -344,6 +366,58 @@ function createChatWidget(node) {
         localStorage.setItem(LS_RVC, rvcSelect.value);
     });
 
+    // ── TTS speed control ────────────────────────────────────────────────
+    const speedLabel = document.createElement("span");
+    speedLabel.className = "llm-tts-label";
+    speedLabel.textContent = "Speed:";
+    speedLabel.style.display = "none";
+
+    const speedInput = document.createElement("input");
+    speedInput.type = "number";
+    speedInput.min = "0.5";
+    speedInput.max = "2.0";
+    speedInput.step = "0.1";
+    speedInput.value = localStorage.getItem(LS_SPEED) || "1.0";
+    speedInput.title = "TTS playback speed (0.5 – 2.0)";
+    speedInput.style.display = "none";
+    speedInput.addEventListener("change", () => {
+        let v = parseFloat(speedInput.value);
+        if (isNaN(v)) v = 1.0;
+        v = Math.max(0.5, Math.min(2.0, Math.round(v * 10) / 10));
+        speedInput.value = v.toFixed(1);
+        localStorage.setItem(LS_SPEED, speedInput.value);
+    });
+    // Prevent graph shortcuts while focused on input
+    speedInput.addEventListener("keydown",  (e) => { e.stopPropagation(); });
+    speedInput.addEventListener("keyup",    (e) => { e.stopPropagation(); });
+    speedInput.addEventListener("keypress", (e) => { e.stopPropagation(); });
+
+    // ── RVC pitch control ────────────────────────────────────────────────
+    const pitchLabel = document.createElement("span");
+    pitchLabel.className = "llm-tts-label";
+    pitchLabel.textContent = "Pitch:";
+    pitchLabel.style.display = "none";
+
+    const pitchInput = document.createElement("input");
+    pitchInput.type = "number";
+    pitchInput.min = "-12";
+    pitchInput.max = "12";
+    pitchInput.step = "1";
+    pitchInput.value = localStorage.getItem(LS_PITCH) || "0";
+    pitchInput.title = "RVC pitch shift in semitones (-12 to +12)";
+    pitchInput.style.display = "none";
+    pitchInput.addEventListener("change", () => {
+        let v = parseInt(pitchInput.value, 10);
+        if (isNaN(v)) v = 0;
+        v = Math.max(-12, Math.min(12, v));
+        pitchInput.value = v;
+        localStorage.setItem(LS_PITCH, pitchInput.value);
+    });
+    // Prevent graph shortcuts while focused on input
+    pitchInput.addEventListener("keydown",  (e) => { e.stopPropagation(); });
+    pitchInput.addEventListener("keyup",    (e) => { e.stopPropagation(); });
+    pitchInput.addEventListener("keypress", (e) => { e.stopPropagation(); });
+
     toolbar.appendChild(clearBtn);
     toolbar.appendChild(unloadBtn);
     toolbar.appendChild(ttsLabel);
@@ -351,6 +425,10 @@ function createChatWidget(node) {
     toolbar.appendChild(voiceSelect);
     toolbar.appendChild(rvcLabel);
     toolbar.appendChild(rvcSelect);
+    toolbar.appendChild(speedLabel);
+    toolbar.appendChild(speedInput);
+    toolbar.appendChild(pitchLabel);
+    toolbar.appendChild(pitchInput);
 
     root.appendChild(msgArea);
     root.appendChild(inputArea);
@@ -369,6 +447,8 @@ function createChatWidget(node) {
         ttsLabel.style.display = "";
         ttsModeSelect.style.display = "";
         voiceSelect.style.display = "";
+        speedLabel.style.display = "";
+        speedInput.style.display = "";
         msgArea.querySelectorAll(".llm-speak-btn").forEach(b => {
             b.style.display = "";
         });
@@ -386,6 +466,8 @@ function createChatWidget(node) {
         if (rvcModels.length > 0) {
             rvcLabel.style.display = "";
             rvcSelect.style.display = "";
+            pitchLabel.style.display = "";
+            pitchInput.style.display = "";
             for (const stem of rvcModels) {
                 const opt = document.createElement("option");
                 opt.value = stem;
@@ -520,13 +602,18 @@ function createChatWidget(node) {
     /** Fetch a WAV blob for the given text from the TTS server. */
     async function fetchTTSBlob(text) {
         const { kokoroVoice, rvcModel, langCode } = resolveVoice();
+        const speed = parseFloat(speedInput.value) || 1.0;
+        const pitch = parseInt(pitchInput.value, 10) || 0;
         const body = {
             text:     text.trim(),
             voice:    kokoroVoice,
             language: langCode,
-            speed:    1.0,
+            speed:    speed,
         };
-        if (rvcModel) body.rvc_model = rvcModel;
+        if (rvcModel) {
+            body.rvc_model = rvcModel;
+            body.rvc_pitch = pitch;
+        }
 
         const resp = await fetch("/kokoro_tts/speak", {
             method: "POST",
@@ -657,8 +744,8 @@ function createChatWidget(node) {
                     prefetchPromise = Promise.resolve(prefetched);
                 }
 
-                // Check for more work
-                if (sentenceQueue.length === 0 && queueDoneRef.done) break;
+                // Check for more work (don't exit if there's a prefetched blob waiting)
+                if (sentenceQueue.length === 0 && !prefetchPromise && queueDoneRef.done) break;
             }
         } finally {
             ttsRunning = false;
