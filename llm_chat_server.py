@@ -48,7 +48,7 @@ def _load_model(model_rel, context_length, gpu_layers):
             model_path=model_path,
             n_ctx=context_length,
             n_gpu_layers=gpu_layers,
-            verbose=True,
+            verbose=False,
         )
     except Exception as exc:
         _llm = None
@@ -131,85 +131,77 @@ async def llm_chat_send(request):
     await resp.prepare(request)
 
     import asyncio
+    import queue as queue_mod
 
-    def _generate():
-        """Run in thread — yields (token_text) or raises."""
-        with _lock:
-            llm = _load_model(model, context_length, gpu_layers)
-            stream = llm.create_chat_completion(
-                messages=messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                seed=seed if seed != 0 else None,
-                stream=True,
-            )
-            for chunk in stream:
-                delta = chunk.get("choices", [{}])[0].get("delta", {})
-                token = delta.get("content")
-                if token:
-                    yield token
+    q = queue_mod.Queue()
+    _DONE = object()
+    _error_holder = [None]
+
+    def _producer():
+        """Run blocking generation in a thread, push tokens to queue."""
+        try:
+            with _lock:
+                llm = _load_model(model, context_length, gpu_layers)
+                stream = llm.create_chat_completion(
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    seed=seed if seed != 0 else None,
+                    stream=True,
+                )
+                for chunk in stream:
+                    delta = chunk.get("choices", [{}])[0].get("delta", {})
+                    token = delta.get("content")
+                    if token:
+                        q.put(token)
+        except Exception as exc:
+            _error_holder[0] = exc
+        finally:
+            q.put(_DONE)
+
+    thread = threading.Thread(target=_producer, daemon=True)
+    thread.start()
 
     loop = asyncio.get_event_loop()
     full_text = []
     start = time.perf_counter()
     cancelled = False
 
-    try:
-        # We run the blocking generator in a thread but consume it
-        # one token at a time so we can detect client disconnect.
-        import queue
+    # Consume tokens from the queue, forwarding each as an SSE event.
+    # queue.get(timeout=0.5) is used so we periodically yield back to
+    # the event loop — if it times out we just loop and try again.
+    while True:
+        try:
+            tok = await loop.run_in_executor(
+                None, lambda: q.get(timeout=0.5)
+            )
+        except queue_mod.Empty:
+            # No token yet — just loop back and wait more
+            continue
 
-        q = queue.Queue()
-        _DONE = object()
-        _error_holder = [None]
+        if tok is _DONE:
+            break
 
-        def _producer():
-            try:
-                for tok in _generate():
-                    q.put(tok)
-            except Exception as exc:
-                _error_holder[0] = exc
-            finally:
-                q.put(_DONE)
+        full_text.append(tok)
+        sse = f"data: {json.dumps({'token': tok})}\n\n"
+        try:
+            await resp.write(sse.encode("utf-8"))
+        except (ConnectionResetError, ConnectionAbortedError):
+            cancelled = True
+            break
 
-        thread = threading.Thread(target=_producer, daemon=True)
-        thread.start()
-
-        while True:
-            # Non-blocking poll so we can check for client disconnect
-            tok = await loop.run_in_executor(None, lambda: q.get(timeout=0.5))
-            if tok is _DONE:
-                break
-
-            full_text.append(tok)
-            sse = f"data: {json.dumps({'token': tok})}\n\n"
-            try:
-                await resp.write(sse.encode("utf-8"))
-            except (ConnectionResetError, ConnectionAbortedError):
-                cancelled = True
-                break
-
-    except Exception as exc:
-        # queue.get timeout just means no token yet — loop again
-        # But if the generator raised, _error_holder has it
-        if isinstance(exc, queue.Empty):
-            pass
-
-    # Drain remaining tokens if we broke out early
     if cancelled:
-        # Let the thread finish naturally (it will end when the generator is done)
         print("[LLM-Chat] Client cancelled generation")
-
-    # Check for generator errors
-    if not cancelled and _error_holder[0] is not None:
+    elif _error_holder[0] is not None:
         err_msg = str(_error_holder[0])
+        print(f"[LLM-Chat] Generation error: {err_msg}")
         try:
             sse = f"data: {json.dumps({'error': err_msg})}\n\n"
             await resp.write(sse.encode("utf-8"))
         except Exception:
             pass
-    elif not cancelled:
+    else:
         elapsed = time.perf_counter() - start
         done_msg = {
             "done": True,
