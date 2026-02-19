@@ -201,10 +201,13 @@ def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
     tv = Version(transformers.__version__)
     dtype_kwarg = "dtype" if tv >= Version("4.56.0") else "torch_dtype"
 
+    # NOTE: low_cpu_mem_usage=True causes meta-tensor errors in vibevoice's
+    # acoustic tokenizer __init__ (calls .item() during construction).
+    # We omit it and let transformers load normally — the model is 2GB so
+    # peak RAM usage during load is acceptable.
     model_kwargs = {
         "trust_remote_code": True,
         dtype_kwarg: dtype,
-        "low_cpu_mem_usage": True,
     }
     if torch.cuda.is_available():
         model_kwargs["device_map"] = "cuda"
