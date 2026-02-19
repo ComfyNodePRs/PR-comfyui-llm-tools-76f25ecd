@@ -188,7 +188,7 @@ class SineGen(nn.Module):
 
 class SourceModuleHnNSF(nn.Module):
     def __init__(self, sampling_rate, harmonic_num=0, sine_amp=0.1,
-                 add_noise_std=0.003, voiced_threshold=0):
+                 add_noise_std=0.003, voiced_threshold=0, is_half=False):
         super().__init__()
         self.sine_amp = sine_amp
         self.noise_std = add_noise_std
