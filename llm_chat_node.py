@@ -4,6 +4,7 @@ import time
 import folder_paths
 from llama_cpp import Llama
 
+from .llm_utils import resolve_gpu_layers
 
 # Reuse the folder registration from llm_gguf_node (already registered at import time)
 
@@ -147,18 +148,20 @@ class LLMChatContinue:
 
 def _get_or_load_model(cache, model, context_length, gpu_layers):
     model_path = folder_paths.get_full_path_or_raise("LLMs", model)
-    llm = cache.get(model_path)
+    actual_gpu_layers = resolve_gpu_layers(model_path, context_length, gpu_layers)
+    cache_key = (model_path, context_length, actual_gpu_layers)
+    llm = cache.get(cache_key)
 
-    if llm is None or llm.n_ctx() != context_length:
+    if llm is None:
         _evict_cache(cache)
-        print(f"[LLM-Tools] Loading model: {model}")
+        print(f"[LLM-Tools] Loading model: {model}  gpu_layers={actual_gpu_layers}")
         llm = Llama(
             model_path=model_path,
             n_ctx=context_length,
-            n_gpu_layers=gpu_layers,
+            n_gpu_layers=actual_gpu_layers,
             verbose=False,
         )
-        cache[model_path] = llm
+        cache[cache_key] = llm
 
     return llm
 

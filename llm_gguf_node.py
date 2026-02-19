@@ -5,6 +5,8 @@ from pathlib import Path
 import folder_paths
 from llama_cpp import Llama
 
+from .llm_utils import resolve_gpu_layers
+
 # Register the LLMs folder so ComfyUI scans models/LLM for .gguf files
 LLM_DIR = os.path.join(folder_paths.models_dir, "LLM")
 os.makedirs(LLM_DIR, exist_ok=True)
@@ -16,7 +18,7 @@ folder_paths.folder_names_and_paths["LLMs"][1].add(".gguf")
 class LLMGGUFNode:
     """ComfyUI node for text generation using GGUF models via llama.cpp."""
 
-    _model_cache = {}  # class-level cache: {model_path: Llama}
+    _model_cache = {}  # class-level cache: {cache_key: (Llama, actual_gpu_layers)}
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -63,7 +65,7 @@ class LLMGGUFNode:
                     "min": -1,
                     "max": 200,
                     "step": 1,
-                    "tooltip": "Number of layers to offload to GPU (-1 = all)",
+                    "tooltip": "GPU layers to offload (-1 = auto-fit to VRAM)",
                 }),
                 "keep_model_loaded": ("BOOLEAN", {
                     "default": True,
@@ -98,32 +100,21 @@ class LLMGGUFNode:
         seed,
     ):
         model_path = folder_paths.get_full_path_or_raise("LLMs", model)
-        cache_key = model_path
+        actual_gpu_layers = resolve_gpu_layers(model_path, context_length, gpu_layers)
+        cache_key = (model_path, context_length, actual_gpu_layers)
 
         # Load or reuse model
         llm = self._model_cache.get(cache_key)
         if llm is None:
-            # Evict any previously cached model to free memory
             self._evict_cache()
-            print(f"[LLM-Tools] Loading model: {model}")
+            print(f"[LLM-Tools] Loading model: {model}  gpu_layers={actual_gpu_layers}")
             llm = Llama(
                 model_path=model_path,
                 n_ctx=context_length,
-                n_gpu_layers=gpu_layers,
+                n_gpu_layers=actual_gpu_layers,
                 verbose=False,
             )
             self._model_cache[cache_key] = llm
-        else:
-            # Update context length if changed
-            if llm.n_ctx() != context_length:
-                self._evict_cache()
-                llm = Llama(
-                    model_path=model_path,
-                    n_ctx=context_length,
-                    n_gpu_layers=gpu_layers,
-                    verbose=False,
-                )
-                self._model_cache[cache_key] = llm
 
         messages = []
         if system_prompt.strip():

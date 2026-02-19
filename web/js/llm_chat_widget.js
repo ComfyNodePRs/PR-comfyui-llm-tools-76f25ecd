@@ -265,6 +265,9 @@ function createChatWidget(node) {
     // ── send / stop logic ───────────────────────────────────────────────
 
     function stopGeneration() {
+        // Tell the server to stop generating (cancel flag)
+        fetch("/llm_chat/stop", { method: "POST" }).catch(() => {});
+        // Also abort the client-side fetch
         if (abortController) {
             abortController.abort();
             abortController = null;

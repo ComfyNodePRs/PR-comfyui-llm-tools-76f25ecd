@@ -16,25 +16,33 @@ import folder_paths
 from server import PromptServer
 from aiohttp import web
 
+from .llm_utils import resolve_gpu_layers
+
 # ── lazy model loader ──────────────────────────────────────────────────────
-_lock = threading.Lock()
+
+_model_lock = threading.Lock()   # protects load/unload only
 _llm = None
 _llm_model_path = None
 _llm_ctx = None
 _llm_gpu = None
 
+# Cancel flag: set by stop/unload, checked by the producer between tokens
+_cancel = threading.Event()
+
 
 def _load_model(model_rel, context_length, gpu_layers):
-    """Load a model (or reuse the cached one)."""
+    """Load a model (or reuse the cached one).
+    When gpu_layers is -1 (auto), estimates how many layers fit in VRAM."""
     global _llm, _llm_model_path, _llm_ctx, _llm_gpu
 
     model_path = folder_paths.get_full_path_or_raise("LLMs", model_rel)
+    actual_gpu_layers = resolve_gpu_layers(model_path, context_length, gpu_layers)
 
     if (
         _llm is not None
         and _llm_model_path == model_path
         and _llm_ctx == context_length
-        and _llm_gpu == gpu_layers
+        and _llm_gpu == actual_gpu_layers
     ):
         return _llm
 
@@ -42,12 +50,12 @@ def _load_model(model_rel, context_length, gpu_layers):
 
     from llama_cpp import Llama
 
-    print(f"[LLM-Chat] Loading {model_rel}  ctx={context_length}  gpu={gpu_layers}")
+    print(f"[LLM-Chat] Loading {model_rel}  ctx={context_length}  gpu_layers={actual_gpu_layers}")
     try:
         _llm = Llama(
             model_path=model_path,
             n_ctx=context_length,
-            n_gpu_layers=gpu_layers,
+            n_gpu_layers=actual_gpu_layers,
             verbose=False,
         )
     except Exception as exc:
@@ -56,7 +64,7 @@ def _load_model(model_rel, context_length, gpu_layers):
         raise
     _llm_model_path = model_path
     _llm_ctx = context_length
-    _llm_gpu = gpu_layers
+    _llm_gpu = actual_gpu_layers
     return _llm
 
 
@@ -95,9 +103,9 @@ async def llm_chat_send(request):
     The frontend can abort the fetch to cancel generation.
 
     Sends events:
-      data: {"token": "..."}        – each generated token
-      data: {"done": true, ...}     – final message with stats
-      data: {"error": "..."}        – on failure
+      data: {"token": "..."}        - each generated token
+      data: {"done": true, ...}     - final message with stats
+      data: {"error": "..."}        - on failure
     """
     try:
         data = await request.json()
@@ -137,24 +145,32 @@ async def llm_chat_send(request):
     _DONE = object()
     _error_holder = [None]
 
+    # Clear any previous cancel signal
+    _cancel.clear()
+
     def _producer():
         """Run blocking generation in a thread, push tokens to queue."""
         try:
-            with _lock:
+            # Only hold the lock during model load, not during generation
+            with _model_lock:
                 llm = _load_model(model, context_length, gpu_layers)
-                stream = llm.create_chat_completion(
-                    messages=messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    seed=seed if seed != 0 else None,
-                    stream=True,
-                )
-                for chunk in stream:
-                    delta = chunk.get("choices", [{}])[0].get("delta", {})
-                    token = delta.get("content")
-                    if token:
-                        q.put(token)
+
+            stream = llm.create_chat_completion(
+                messages=messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                seed=seed if seed != 0 else None,
+                stream=True,
+            )
+            for chunk in stream:
+                # Check cancel flag between tokens
+                if _cancel.is_set():
+                    break
+                delta = chunk.get("choices", [{}])[0].get("delta", {})
+                token = delta.get("content")
+                if token:
+                    q.put(token)
         except Exception as exc:
             _error_holder[0] = exc
         finally:
@@ -169,15 +185,17 @@ async def llm_chat_send(request):
     cancelled = False
 
     # Consume tokens from the queue, forwarding each as an SSE event.
-    # queue.get(timeout=0.5) is used so we periodically yield back to
-    # the event loop — if it times out we just loop and try again.
     while True:
         try:
             tok = await loop.run_in_executor(
                 None, lambda: q.get(timeout=0.5)
             )
         except queue_mod.Empty:
-            # No token yet — just loop back and wait more
+            # No token yet - check if client disconnected
+            if request.transport is None or request.transport.is_closing():
+                _cancel.set()
+                cancelled = True
+                break
             continue
 
         if tok is _DONE:
@@ -187,12 +205,17 @@ async def llm_chat_send(request):
         sse = f"data: {json.dumps({'token': tok})}\n\n"
         try:
             await resp.write(sse.encode("utf-8"))
-        except (ConnectionResetError, ConnectionAbortedError):
+        except (ConnectionResetError, ConnectionAbortedError, Exception):
+            _cancel.set()
             cancelled = True
             break
 
-    if cancelled:
-        print("[LLM-Chat] Client cancelled generation")
+    # Wait for the producer thread to finish (it should be quick now
+    # that _cancel is set, or it already finished naturally).
+    thread.join(timeout=5.0)
+
+    if cancelled or _cancel.is_set():
+        print("[LLM-Chat] Generation stopped")
     elif _error_holder[0] is not None:
         err_msg = str(_error_holder[0])
         print(f"[LLM-Chat] Generation error: {err_msg}")
@@ -219,14 +242,29 @@ async def llm_chat_send(request):
         except Exception:
             pass
 
-    await resp.write_eof()
+    try:
+        await resp.write_eof()
+    except Exception:
+        pass
     return resp
+
+
+@routes.post("/llm_chat/stop")
+async def llm_chat_stop(request):
+    """Signal the current generation to stop."""
+    _cancel.set()
+    print("[LLM-Chat] Stop requested")
+    return web.json_response({"status": "stopping"})
 
 
 @routes.post("/llm_chat/unload")
 async def llm_chat_unload(request):
-    """Unload the currently loaded model to free VRAM."""
-    with _lock:
+    """Stop generation and unload the model to free VRAM."""
+    _cancel.set()
+    # Give the producer a moment to notice the cancel flag
+    import asyncio
+    await asyncio.sleep(0.5)
+    with _model_lock:
         _unload_model()
     print("[LLM-Chat] Model unloaded")
     return web.json_response({"status": "unloaded"})
