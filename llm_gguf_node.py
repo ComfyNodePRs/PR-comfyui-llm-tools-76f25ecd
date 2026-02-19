@@ -149,13 +149,23 @@ class LLMGGUFNode:
 
     @classmethod
     def _evict_cache(cls):
-        for key in list(cls._model_cache.keys()):
+        for key, llm in list(cls._model_cache.items()):
+            try:
+                llm.close()
+            except Exception:
+                pass
             del cls._model_cache[key]
         cls._model_cache.clear()
+
+        import gc
+        gc.collect()
+        gc.collect()
+
         try:
             import torch
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+                torch.cuda.synchronize()
         except ImportError:
             pass
 

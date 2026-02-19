@@ -192,13 +192,23 @@ def _run_inference(llm, messages, max_tokens, temperature, top_p, seed):
 
 
 def _evict_cache(cache):
-    for key in list(cache.keys()):
+    for key, llm in list(cache.items()):
+        try:
+            llm.close()
+        except Exception:
+            pass
         del cache[key]
     cache.clear()
+
+    import gc
+    gc.collect()
+    gc.collect()
+
     try:
         import torch
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+            torch.cuda.synchronize()
     except ImportError:
         pass
 
