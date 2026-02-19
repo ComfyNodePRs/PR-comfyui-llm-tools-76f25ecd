@@ -20,9 +20,10 @@ from aiohttp import web
 
 from .llm_utils import resolve_gpu_layers
 
-# ── lazy model loader ──────────────────────────────────────────────────────
+# ── model state ────────────────────────────────────────────────────────────
 
-_model_lock = threading.Lock()   # protects load/unload only
+_model_lock = threading.Lock()       # protects load/unload/replace
+_gen_lock   = threading.Lock()       # held for the entire duration of generation
 _llm = None
 _llm_model_path = None
 _llm_ctx = None
@@ -61,6 +62,7 @@ def _install_abort_callback(llm):
 
 def _load_model(model_rel, context_length, gpu_layers):
     """Load a model (or reuse the cached one).
+    Must be called with _model_lock held.
     When gpu_layers is -1 (auto), estimates how many layers fit in VRAM."""
     global _llm, _llm_model_path, _llm_ctx, _llm_gpu
 
@@ -75,66 +77,107 @@ def _load_model(model_rel, context_length, gpu_layers):
     ):
         return _llm
 
-    _unload_model()
+    _unload_model_inner()
 
     from llama_cpp import Llama
 
     print(f"[LLM-Chat] Loading {model_rel}  ctx={context_length}  gpu_layers={actual_gpu_layers}")
+    new_llm = None
     try:
-        _llm = Llama(
+        new_llm = Llama(
             model_path=model_path,
             n_ctx=context_length,
             n_gpu_layers=actual_gpu_layers,
             verbose=False,
         )
-        _install_abort_callback(_llm)
+        _install_abort_callback(new_llm)
     except Exception as exc:
-        _llm = None
+        # Clean up the partially-constructed object before re-raising
+        if new_llm is not None:
+            try:
+                new_llm.close()
+            except Exception:
+                pass
+            del new_llm
+        import gc
+        gc.collect()
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
         print(f"[LLM-Chat] FAILED to load model: {exc}")
         raise
+
+    _llm = new_llm
     _llm_model_path = model_path
     _llm_ctx = context_length
     _llm_gpu = actual_gpu_layers
     return _llm
 
 
-def _unload_model():
+def _unload_model_inner():
+    """
+    Release the current model. Must be called with _model_lock held.
+    Does NOT wait for generation to finish — call _unload_model() from
+    outside to do that safely.
+    """
     global _llm, _llm_model_path, _llm_ctx, _llm_gpu, _abort_cb_ref
-    if _llm is not None:
-        # Remove the abort callback first (prevent dangling pointer)
-        try:
-            from llama_cpp.llama_cpp import llama_set_abort_callback
-            llama_set_abort_callback(_llm.ctx, None, None)
-        except Exception:
-            pass
-        _abort_cb_ref = None
+    if _llm is None:
+        return
 
-        # Explicitly close the model (frees native CUDA/CPU memory)
-        try:
-            _llm.close()
-        except Exception:
-            pass
+    # Remove the abort callback first (prevent dangling pointer)
+    try:
+        from llama_cpp.llama_cpp import llama_set_abort_callback
+        llama_set_abort_callback(_llm.ctx, None, None)
+    except Exception:
+        pass
+    _abort_cb_ref = None
 
-        del _llm
-        _llm = None
-        _llm_model_path = None
-        _llm_ctx = None
-        _llm_gpu = None
+    # Explicitly close the model (frees native CUDA/CPU memory)
+    try:
+        _llm.close()
+    except Exception:
+        pass
 
-        # Double gc.collect to handle pointers freed by first pass
-        import gc
-        gc.collect()
-        gc.collect()
+    del _llm
+    _llm = None
+    _llm_model_path = None
+    _llm_ctx = None
+    _llm_gpu = None
 
-        try:
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-                torch.cuda.synchronize()
-        except Exception:
-            pass
+    import gc
+    gc.collect()
+    gc.collect()
 
-        print("[LLM-Chat] VRAM released")
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
+    except Exception:
+        pass
+
+    print("[LLM-Chat] Model unloaded")
+
+
+def _unload_model():
+    """
+    Signal cancellation, wait for any active generation to finish,
+    then unload the model under the model lock.
+    """
+    _cancel.set()
+
+    # Wait until the generation thread releases _gen_lock (max 10s)
+    acquired = _gen_lock.acquire(timeout=10.0)
+    try:
+        with _model_lock:
+            _unload_model_inner()
+    finally:
+        if acquired:
+            _gen_lock.release()
 
 
 # ── API routes ─────────────────────────────────────────────────────────────
@@ -203,34 +246,36 @@ async def llm_chat_send(request):
 
     def _producer():
         """Run blocking generation in a thread, push tokens to queue."""
-        try:
-            # Only hold the lock during model load, not during generation
-            with _model_lock:
-                llm = _load_model(model, context_length, gpu_layers)
+        # Hold _gen_lock for the entire lifetime of this generation.
+        # _unload_model() will block until we release it.
+        with _gen_lock:
+            try:
+                with _model_lock:
+                    llm = _load_model(model, context_length, gpu_layers)
 
-            stream = llm.create_chat_completion(
-                messages=messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                seed=seed if seed != 0 else None,
-                stream=True,
-            )
-            for chunk in stream:
+                stream = llm.create_chat_completion(
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    seed=seed if seed != 0 else None,
+                    stream=True,
+                )
+                for chunk in stream:
+                    if _cancel.is_set():
+                        break
+                    delta = chunk.get("choices", [{}])[0].get("delta", {})
+                    token = delta.get("content")
+                    if token:
+                        q.put(token)
+            except Exception as exc:
+                # Abort callback causes an exception — treat as cancellation
                 if _cancel.is_set():
-                    break
-                delta = chunk.get("choices", [{}])[0].get("delta", {})
-                token = delta.get("content")
-                if token:
-                    q.put(token)
-        except Exception as exc:
-            # Abort callback causes an exception — treat as cancellation
-            if _cancel.is_set():
-                pass
-            else:
-                _error_holder[0] = exc
-        finally:
-            q.put(_DONE)
+                    pass
+                else:
+                    _error_holder[0] = exc
+            finally:
+                q.put(_DONE)
 
     thread = threading.Thread(target=_producer, daemon=True)
     thread.start()
@@ -318,10 +363,10 @@ async def llm_chat_stop(request):
 @routes.post("/llm_chat/unload")
 async def llm_chat_unload(request):
     """Stop generation and unload the model to free VRAM."""
-    _cancel.set()
     import asyncio
-    await asyncio.sleep(0.5)
-    with _model_lock:
-        _unload_model()
-    print("[LLM-Chat] Model unloaded")
+    # Run the blocking unload (which waits for gen_lock) in a thread
+    # so we don't block the aiohttp event loop
+    loop = asyncio.get_event_loop()
+    await loop.run_in_executor(None, _unload_model)
+    print("[LLM-Chat] Unload complete")
     return web.json_response({"status": "unloaded"})
