@@ -1,0 +1,374 @@
+import { app } from "/scripts/app.js";
+
+/* ────────────────────────────────────────────────────────────────────────
+   LLM Chat Widget – an interactive chat panel embedded in the node.
+   Talks directly to /llm_chat/send without going through ComfyUI's queue.
+   ──────────────────────────────────────────────────────────────────────── */
+
+const CSS = `
+.llm-chat-root {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    font-family: system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    color: #ddd;
+    background: #1a1a2e;
+    border-radius: 6px;
+    overflow: hidden;
+}
+
+/* ── messages area ────────────────────────────────────────────────────── */
+.llm-chat-messages {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-height: 200px;
+}
+.llm-chat-messages::-webkit-scrollbar { width: 6px; }
+.llm-chat-messages::-webkit-scrollbar-thumb { background: #555; border-radius: 3px; }
+
+.llm-msg {
+    max-width: 85%;
+    padding: 8px 12px;
+    border-radius: 12px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+.llm-msg-user {
+    align-self: flex-end;
+    background: #2d5aa0;
+    border-bottom-right-radius: 4px;
+}
+.llm-msg-assistant {
+    align-self: flex-start;
+    background: #333;
+    border-bottom-left-radius: 4px;
+}
+.llm-msg-system {
+    align-self: center;
+    background: #2a2a3e;
+    font-style: italic;
+    font-size: 11px;
+    color: #999;
+    padding: 4px 10px;
+    border-radius: 8px;
+}
+.llm-msg-meta {
+    font-size: 10px;
+    color: #777;
+    margin-top: 3px;
+}
+
+/* ── typing indicator ─────────────────────────────────────────────────── */
+.llm-typing {
+    align-self: flex-start;
+    padding: 8px 16px;
+    background: #333;
+    border-radius: 12px;
+    border-bottom-left-radius: 4px;
+    display: none;
+}
+.llm-typing span {
+    display: inline-block;
+    width: 6px; height: 6px;
+    margin: 0 1px;
+    background: #888;
+    border-radius: 50%;
+    animation: llm-bounce 1.2s infinite;
+}
+.llm-typing span:nth-child(2) { animation-delay: 0.2s; }
+.llm-typing span:nth-child(3) { animation-delay: 0.4s; }
+@keyframes llm-bounce {
+    0%, 60%, 100% { transform: translateY(0); }
+    30% { transform: translateY(-6px); }
+}
+
+/* ── input area ───────────────────────────────────────────────────────── */
+.llm-chat-input-area {
+    display: flex;
+    gap: 4px;
+    padding: 6px 8px;
+    background: #16162a;
+    border-top: 1px solid #333;
+}
+.llm-chat-input {
+    flex: 1;
+    background: #222;
+    border: 1px solid #444;
+    border-radius: 6px;
+    color: #eee;
+    padding: 8px 10px;
+    font-size: 13px;
+    font-family: inherit;
+    resize: none;
+    min-height: 36px;
+    max-height: 100px;
+    outline: none;
+}
+.llm-chat-input:focus { border-color: #5588cc; }
+.llm-chat-input::placeholder { color: #666; }
+
+.llm-chat-btn {
+    background: #2d5aa0;
+    color: #fff;
+    border: none;
+    border-radius: 6px;
+    padding: 0 14px;
+    font-size: 13px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.llm-chat-btn:hover { background: #3a6dbb; }
+.llm-chat-btn:disabled { background: #444; cursor: default; }
+
+/* ── toolbar ──────────────────────────────────────────────────────────── */
+.llm-chat-toolbar {
+    display: flex;
+    gap: 4px;
+    padding: 4px 8px;
+    background: #16162a;
+    border-top: 1px solid #333;
+    flex-wrap: wrap;
+}
+.llm-chat-toolbar button {
+    background: #2a2a3e;
+    color: #aaa;
+    border: 1px solid #444;
+    border-radius: 4px;
+    padding: 3px 8px;
+    font-size: 11px;
+    cursor: pointer;
+}
+.llm-chat-toolbar button:hover { background: #3a3a55; color: #ddd; }
+`;
+
+// inject CSS once
+if (!document.getElementById("llm-chat-css")) {
+    const style = document.createElement("style");
+    style.id = "llm-chat-css";
+    style.textContent = CSS;
+    document.head.appendChild(style);
+}
+
+
+function createChatWidget(node) {
+    // ── state ────────────────────────────────────────────────────────────
+    let messages = [];   // {role, content}
+    let busy = false;
+
+    // ── DOM ──────────────────────────────────────────────────────────────
+    const root = document.createElement("div");
+    root.className = "llm-chat-root";
+
+    const msgArea = document.createElement("div");
+    msgArea.className = "llm-chat-messages";
+
+    const typing = document.createElement("div");
+    typing.className = "llm-typing";
+    typing.innerHTML = "<span></span><span></span><span></span>";
+    msgArea.appendChild(typing);
+
+    const inputArea = document.createElement("div");
+    inputArea.className = "llm-chat-input-area";
+
+    const inputBox = document.createElement("textarea");
+    inputBox.className = "llm-chat-input";
+    inputBox.placeholder = "Type a message… (Shift+Enter for newline)";
+    inputBox.rows = 1;
+
+    const sendBtn = document.createElement("button");
+    sendBtn.className = "llm-chat-btn";
+    sendBtn.textContent = "Send";
+
+    inputArea.appendChild(inputBox);
+    inputArea.appendChild(sendBtn);
+
+    const toolbar = document.createElement("div");
+    toolbar.className = "llm-chat-toolbar";
+
+    const clearBtn = document.createElement("button");
+    clearBtn.textContent = "Clear chat";
+    const unloadBtn = document.createElement("button");
+    unloadBtn.textContent = "Unload model";
+    toolbar.appendChild(clearBtn);
+    toolbar.appendChild(unloadBtn);
+
+    root.appendChild(msgArea);
+    root.appendChild(inputArea);
+    root.appendChild(toolbar);
+
+    // ── helpers ──────────────────────────────────────────────────────────
+
+    function getWidgetValue(name) {
+        const w = node.widgets?.find(w => w.name === name);
+        return w ? w.value : undefined;
+    }
+
+    function scrollToBottom() {
+        requestAnimationFrame(() => {
+            msgArea.scrollTop = msgArea.scrollHeight;
+        });
+    }
+
+    function appendBubble(role, content, meta) {
+        const div = document.createElement("div");
+        div.className = `llm-msg llm-msg-${role}`;
+        div.textContent = content;
+        if (meta) {
+            const m = document.createElement("div");
+            m.className = "llm-msg-meta";
+            m.textContent = meta;
+            div.appendChild(m);
+        }
+        msgArea.insertBefore(div, typing);
+        scrollToBottom();
+    }
+
+    function renderAllMessages() {
+        // remove all bubbles, keep typing indicator
+        Array.from(msgArea.children).forEach(c => {
+            if (c !== typing) msgArea.removeChild(c);
+        });
+        messages.forEach(m => appendBubble(m.role, m.content, m.meta || ""));
+    }
+
+    // ── send logic ──────────────────────────────────────────────────────
+
+    async function send() {
+        const text = inputBox.value.trim();
+        if (!text || busy) return;
+
+        const model = getWidgetValue("model");
+        if (!model) { alert("Select a model first."); return; }
+
+        // add system prompt on first message
+        if (messages.length === 0) {
+            const sys = getWidgetValue("system_prompt") || "";
+            if (sys.trim()) {
+                messages.push({ role: "system", content: sys.trim() });
+                appendBubble("system", sys.trim());
+            }
+        }
+
+        messages.push({ role: "user", content: text });
+        appendBubble("user", text);
+        inputBox.value = "";
+        inputBox.style.height = "36px";
+
+        busy = true;
+        sendBtn.disabled = true;
+        typing.style.display = "block";
+        scrollToBottom();
+
+        try {
+            const resp = await fetch("/llm_chat/send", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    model:          model,
+                    messages:       messages.filter(m => m.role !== "meta"),
+                    max_tokens:     getWidgetValue("max_tokens")     ?? 512,
+                    temperature:    getWidgetValue("temperature")    ?? 0.7,
+                    top_p:          getWidgetValue("top_p")          ?? 0.9,
+                    context_length: getWidgetValue("context_length") ?? 2048,
+                    gpu_layers:     getWidgetValue("gpu_layers")     ?? -1,
+                    seed:           getWidgetValue("seed")           ?? 0,
+                }),
+            });
+
+            const data = await resp.json();
+            if (data.error) throw new Error(data.error);
+
+            const meta = `${data.elapsed}s · ${data.usage?.completion_tokens ?? "?"} tokens`;
+            messages.push({ role: "assistant", content: data.response, meta });
+            appendBubble("assistant", data.response, meta);
+
+        } catch (err) {
+            const errMsg = `Error: ${err.message}`;
+            appendBubble("system", errMsg);
+        } finally {
+            busy = false;
+            sendBtn.disabled = false;
+            typing.style.display = "none";
+        }
+    }
+
+    // ── events ──────────────────────────────────────────────────────────
+
+    sendBtn.addEventListener("click", send);
+
+    inputBox.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            e.stopPropagation();
+            send();
+        }
+    });
+
+    // auto-grow textarea
+    inputBox.addEventListener("input", () => {
+        inputBox.style.height = "36px";
+        inputBox.style.height = Math.min(inputBox.scrollHeight, 100) + "px";
+    });
+
+    // prevent graph keyboard shortcuts when typing
+    inputBox.addEventListener("keydown", (e) => { e.stopPropagation(); });
+    inputBox.addEventListener("keyup",   (e) => { e.stopPropagation(); });
+    inputBox.addEventListener("keypress", (e) => { e.stopPropagation(); });
+
+    clearBtn.addEventListener("click", () => {
+        messages = [];
+        renderAllMessages();
+    });
+
+    unloadBtn.addEventListener("click", async () => {
+        try {
+            await fetch("/llm_chat/unload", { method: "POST" });
+        } catch (_) {}
+    });
+
+    // ── add as ComfyUI DOM widget ───────────────────────────────────────
+
+    const widget = node.addDOMWidget("chat_window", "custom", root, {
+        serialize: false,
+        hideOnZoom: false,
+    });
+
+    // size the node
+    node.size = [420, 620];
+    widget.computeSize = () => [420, 440];
+
+    return widget;
+}
+
+
+/* ────────────────────────────────────────────────────────────────────────
+   Register the extension
+   ──────────────────────────────────────────────────────────────────────── */
+
+app.registerExtension({
+    name: "LLMTools.ChatWidget",
+
+    async beforeRegisterNodeDef(nodeType, nodeData, appRef) {
+        if (nodeData.name !== "LLMChatNode") return;
+
+        const origCreated = nodeType.prototype.onNodeCreated;
+        nodeType.prototype.onNodeCreated = function () {
+            origCreated?.apply(this, arguments);
+            createChatWidget(this);
+        };
+    },
+
+    nodeCreated(node) {
+        if (node.comfyClass !== "LLMChatNode") return;
+        // theme
+        node.color = "#1e3a5f";
+        node.bgcolor = "#1a1a2e";
+    },
+});
