@@ -3,8 +3,10 @@ Server-side API routes for Kokoro TTS in the LLM Chat widget.
 
 Endpoints:
   POST /kokoro_tts/speak   - Generate audio from text, return WAV
+                             Optional field: rvc_model (stem of .pth in models/TTS/RVC/)
+                             Optional field: rvc_pitch (semitones, default 0)
   POST /kokoro_tts/unload  - Unload the Kokoro model to free memory
-  GET  /kokoro_tts/voices  - List available voices
+  GET  /kokoro_tts/voices  - List available Kokoro voices + RVC models
 """
 
 import io
@@ -23,10 +25,19 @@ _tts_lock = threading.Lock()
 
 @routes.get("/kokoro_tts/voices")
 async def kokoro_voices(request):
-    """Return available voices and languages."""
+    """Return available Kokoro voices, languages, and RVC models."""
+    # Import here so RVC scan happens at request time, not module load
+    rvc_models = []
+    try:
+        from .rvc_server import _scan_models
+        rvc_models = _scan_models()
+    except Exception:
+        pass
+
     return web.json_response({
         "voices": VOICES,
         "languages": {k: v for k, v in LANGUAGES.items()},
+        "rvc_models": rvc_models,
     })
 
 
@@ -36,10 +47,12 @@ async def kokoro_speak(request):
     Generate speech from text, return as WAV audio.
 
     Request JSON:
-      text:     string (required)
-      voice:    string (default "af_heart")
-      language: string (default "en-us" — the language code, not display name)
-      speed:    float  (default 1.0)
+      text:      string  (required)
+      voice:     string  (default "af_heart")
+      language:  string  (default "en-us")
+      speed:     float   (default 1.0)
+      rvc_model: string  (optional — stem of .pth file in models/TTS/RVC/)
+      rvc_pitch: int     (optional — semitone shift, default 0)
     """
     import asyncio
 
@@ -52,9 +65,11 @@ async def kokoro_speak(request):
     if not text:
         return web.json_response({"error": "No text provided"}, status=400)
 
-    voice = data.get("voice", "af_heart")
+    voice     = data.get("voice", "af_heart")
     lang_code = data.get("language", "en-us")
-    speed = float(data.get("speed", 1.0))
+    speed     = float(data.get("speed", 1.0))
+    rvc_model = data.get("rvc_model", "").strip()   # "" → no RVC
+    rvc_pitch = int(data.get("rvc_pitch", 0))
 
     loop = asyncio.get_event_loop()
 
@@ -79,19 +94,31 @@ async def kokoro_speak(request):
         print(f"[Kokoro-TTS] Error: {e}")
         return web.json_response({"error": str(e)}, status=500)
 
-    # Encode as WAV
+    # Encode Kokoro output as WAV
     import numpy as np
-
     buf = io.BytesIO()
     _write_wav(buf, audio, sample_rate)
     wav_bytes = buf.getvalue()
 
+    # ── Optional RVC post-processing ──────────────────────────────────────
+    if rvc_model:
+        def _rvc_convert():
+            from .rvc_server import convert_with_rvc
+            return convert_with_rvc(wav_bytes, rvc_model, f0_up_key=rvc_pitch)
+
+        try:
+            wav_bytes = await loop.run_in_executor(None, _rvc_convert)
+        except RuntimeError as e:
+            # rvc-python not installed — return Kokoro audio with a header warning
+            print(f"[RVC] Skipped: {e}")
+        except Exception as e:
+            print(f"[RVC] Conversion failed: {e}")
+            return web.json_response({"error": f"RVC error: {e}"}, status=500)
+
     return web.Response(
         body=wav_bytes,
         content_type="audio/wav",
-        headers={
-            "Content-Length": str(len(wav_bytes)),
-        },
+        headers={"Content-Length": str(len(wav_bytes))},
     )
 
 
@@ -116,15 +143,15 @@ def _write_wav(f, audio, sample_rate):
     bits_per_sample = 16
 
     # WAV header
-    data_size = len(data_bytes)
-    byte_rate = sample_rate * num_channels * bits_per_sample // 8
+    data_size  = len(data_bytes)
+    byte_rate  = sample_rate * num_channels * bits_per_sample // 8
     block_align = num_channels * bits_per_sample // 8
 
     f.write(b"RIFF")
     f.write(struct.pack("<I", 36 + data_size))
     f.write(b"WAVE")
     f.write(b"fmt ")
-    f.write(struct.pack("<I", 16))                  # subchunk1 size
+    f.write(struct.pack("<I", 16))
     f.write(struct.pack("<H", 1))                   # PCM format
     f.write(struct.pack("<H", num_channels))
     f.write(struct.pack("<I", sample_rate))

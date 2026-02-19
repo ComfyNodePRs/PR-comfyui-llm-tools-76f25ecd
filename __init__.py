@@ -24,6 +24,7 @@ try:
         NODE_DISPLAY_NAME_MAPPINGS as TTS_NAMES,
     )
     from . import kokoro_tts_server  # noqa: F401
+    from . import rvc_server          # noqa: F401  (safe even without rvc-python)
 
     NODE_CLASS_MAPPINGS.update(TTS_NODES)
     NODE_DISPLAY_NAME_MAPPINGS.update(TTS_NAMES)

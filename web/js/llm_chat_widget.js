@@ -261,6 +261,10 @@ function createChatWidget(node) {
     const unloadBtn = document.createElement("button");
     unloadBtn.textContent = "Unload model";
 
+    // ── localStorage keys ────────────────────────────────────────────────
+    const LS_VOICE  = "llm_chat_tts_voice";
+    const LS_MODE   = "llm_chat_tts_mode";
+
     // TTS controls (hidden until detected)
     const ttsLabel = document.createElement("span");
     ttsLabel.className = "llm-tts-label";
@@ -278,12 +282,19 @@ function createChatWidget(node) {
         if (val === "sentence") opt.selected = true;
         ttsModeSelect.appendChild(opt);
     }
+    // Restore saved mode
+    const savedMode = localStorage.getItem(LS_MODE);
+    if (savedMode) ttsModeSelect.value = savedMode;
+    ttsModeSelect.addEventListener("change", () => {
+        localStorage.setItem(LS_MODE, ttsModeSelect.value);
+    });
 
     const voiceSelect = document.createElement("select");
     voiceSelect.title = "TTS Voice";
     voiceSelect.style.display = "none";
-    // Populate with common voices, grouped by region
-    const voiceGroups = {
+
+    // Static Kokoro voice groups
+    const kokoroVoiceGroups = {
         "American F": ["af_heart", "af_bella", "af_nicole", "af_nova", "af_sarah", "af_sky", "af_alloy", "af_aoede", "af_jessica", "af_kore", "af_river"],
         "American M": ["am_adam", "am_echo", "am_eric", "am_liam", "am_michael", "am_onyx", "am_puck", "am_fenrir", "am_santa"],
         "British F": ["bf_alice", "bf_emma", "bf_isabella", "bf_lily"],
@@ -292,18 +303,27 @@ function createChatWidget(node) {
         "Chinese": ["zf_xiaobei", "zf_xiaoni", "zf_xiaoxiao", "zf_xiaoyi", "zm_yunjian", "zm_yunxi", "zm_yunxia", "zm_yunyang"],
         "Other": ["ef_dora", "em_alex", "ff_siwis", "hf_alpha", "hf_beta", "hm_omega", "if_sara", "im_nicola", "pf_dora", "pm_alex"],
     };
-    for (const [group, voices] of Object.entries(voiceGroups)) {
+    for (const [group, voices] of Object.entries(kokoroVoiceGroups)) {
         const optgroup = document.createElement("optgroup");
         optgroup.label = group;
         for (const v of voices) {
             const opt = document.createElement("option");
             opt.value = v;
             opt.textContent = v;
-            if (v === "af_heart") opt.selected = true;
             optgroup.appendChild(opt);
         }
         voiceSelect.appendChild(optgroup);
     }
+    // RVC optgroup — populated dynamically after probe (kept as reference for refresh)
+    const rvcOptgroup = document.createElement("optgroup");
+    rvcOptgroup.label = "RVC";
+    voiceSelect.appendChild(rvcOptgroup);
+
+    // Restore saved voice (before probe, so selection is correct after optgroups load)
+    const savedVoice = localStorage.getItem(LS_VOICE) || "af_heart";
+    voiceSelect.addEventListener("change", () => {
+        localStorage.setItem(LS_VOICE, voiceSelect.value);
+    });
 
     toolbar.appendChild(clearBtn);
     toolbar.appendChild(unloadBtn);
@@ -315,20 +335,49 @@ function createChatWidget(node) {
     root.appendChild(inputArea);
     root.appendChild(toolbar);
 
-    // ── Probe for TTS availability ──────────────────────────────────────
+    // ── Probe for TTS availability + load RVC models ──────────────────────
     fetch("/kokoro_tts/voices").then(r => {
-        if (r.ok) {
-            ttsAvailable = true;
-            ttsLabel.style.display = "";
-            ttsModeSelect.style.display = "";
-            voiceSelect.style.display = "";
-            msgArea.querySelectorAll(".llm-speak-btn").forEach(b => {
-                b.style.display = "";
-            });
-            console.log("[LLM-Chat] Kokoro TTS detected and enabled");
-        } else {
+        if (!r.ok) {
             console.log("[LLM-Chat] Kokoro TTS not available (server returned " + r.status + ")");
+            return null;
         }
+        return r.json();
+    }).then(data => {
+        if (!data) return;
+        ttsAvailable = true;
+        ttsLabel.style.display = "";
+        ttsModeSelect.style.display = "";
+        voiceSelect.style.display = "";
+        msgArea.querySelectorAll(".llm-speak-btn").forEach(b => {
+            b.style.display = "";
+        });
+
+        // Populate RVC optgroup from server response
+        const rvcModels = data.rvc_models || [];
+        // Clear any stale entries
+        while (rvcOptgroup.firstChild) rvcOptgroup.removeChild(rvcOptgroup.firstChild);
+        for (const stem of rvcModels) {
+            const opt = document.createElement("option");
+            opt.value = "rvc:" + stem;   // prefix so we can detect RVC selection
+            opt.textContent = stem;
+            rvcOptgroup.appendChild(opt);
+        }
+        // Remove the optgroup entirely if no RVC models
+        if (rvcModels.length === 0) {
+            rvcOptgroup.remove();
+        }
+
+        // Now restore saved voice (after all options are populated)
+        const allValues = Array.from(voiceSelect.options).map(o => o.value);
+        if (allValues.includes(savedVoice)) {
+            voiceSelect.value = savedVoice;
+        } else {
+            voiceSelect.value = "af_heart";
+        }
+
+        const rvcNote = rvcModels.length > 0
+            ? ` + ${rvcModels.length} RVC model(s)` : "";
+        console.log("[LLM-Chat] Kokoro TTS detected and enabled" + rvcNote);
     }).catch(() => {
         console.log("[LLM-Chat] Kokoro TTS not available (endpoint not found)");
     });
@@ -416,6 +465,19 @@ function createChatWidget(node) {
 
     // ── voice / language resolution ──────────────────────────────────────
 
+    /**
+     * Returns { kokoroVoice, rvcModel } from the current voiceSelect value.
+     * RVC voices are stored as "rvc:<stem>" — they always synthesize with
+     * af_heart (neutral) then pass through the RVC model.
+     */
+    function resolveVoice() {
+        const val = voiceSelect.value;
+        if (val.startsWith("rvc:")) {
+            return { kokoroVoice: "af_heart", rvcModel: val.slice(4), langCode: "en-us" };
+        }
+        return { kokoroVoice: val, rvcModel: "", langCode: getLangCode(val) };
+    }
+
     function getLangCode(voice) {
         const prefix = voice.substring(0, 2);
         const langMap = {
@@ -434,16 +496,19 @@ function createChatWidget(node) {
 
     /** Fetch a WAV blob for the given text from the TTS server. */
     async function fetchTTSBlob(text) {
-        const voice = voiceSelect.value;
+        const { kokoroVoice, rvcModel, langCode } = resolveVoice();
+        const body = {
+            text:     text.trim(),
+            voice:    kokoroVoice,
+            language: langCode,
+            speed:    1.0,
+        };
+        if (rvcModel) body.rvc_model = rvcModel;
+
         const resp = await fetch("/kokoro_tts/speak", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                text: text.trim(),
-                voice: voice,
-                language: getLangCode(voice),
-                speed: 1.0,
-            }),
+            body: JSON.stringify(body),
         });
         if (!resp.ok) {
             const err = await resp.json().catch(() => ({ error: "TTS failed" }));
