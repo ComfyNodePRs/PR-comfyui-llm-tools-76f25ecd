@@ -18,7 +18,8 @@ import folder_paths
 
 # ── Model / voice download URLs ──────────────────────────────────────────────
 
-MODEL_URL = "https://github.com/taylorchu/kokoro-onnx/releases/download/v0.4.3/kokoro-v1.0.onnx"
+MODEL_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx"
+VOICES_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
 MODEL_FILENAME = "kokoro-v1.0.onnx"
 VOICES_FILENAME = "voices-v1.0.bin"
 
@@ -99,32 +100,8 @@ def _download_file(url, filename, dest_dir):
 
 
 def _download_voices(dest_dir):
-    """Download individual voice .pt files from HuggingFace and bundle into .bin."""
-    import requests
-
-    filepath = os.path.join(dest_dir, VOICES_FILENAME)
-    if os.path.exists(filepath):
-        return filepath
-
-    print(f"[Kokoro-TTS] Downloading {len(VOICES)} voice embeddings...")
-    pattern = "https://huggingface.co/hexgrad/Kokoro-82M/resolve/main/voices/{name}.pt"
-    voices = {}
-    for name in VOICES:
-        url = pattern.format(name=name)
-        try:
-            r = requests.get(url)
-            r.raise_for_status()
-            data = torch.load(io.BytesIO(r.content), weights_only=True).numpy()
-            voices[name] = data
-            print(f"  {name}")
-        except Exception as e:
-            print(f"  {name} - FAILED: {e}")
-
-    with open(filepath, "wb") as f:
-        np.savez(f, **voices)
-
-    print(f"[Kokoro-TTS] Saved {VOICES_FILENAME} with {len(voices)} voices")
-    return filepath
+    """Download the pre-built voices bundle from the kokoro-onnx release."""
+    return _download_file(VOICES_URL, VOICES_FILENAME, dest_dir)
 
 
 def _ensure_model_files():
