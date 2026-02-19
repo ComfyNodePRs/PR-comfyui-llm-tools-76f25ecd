@@ -10,49 +10,103 @@ import torch.nn as nn
 import torch.nn.functional as F
 from scipy.signal import get_window
 
-# ── librosa compat shims ───────────────────────────────────────────────────────
+# ── Pure numpy/scipy shims (no librosa / no numba) ────────────────────────────
+# These replace librosa utility functions so we have zero numba dependency.
 
-try:
-    from librosa.util import pad_center
-except ImportError:
-    try:
-        from librosa import pad_center
-    except ImportError:
-        def pad_center(data, size, axis=-1, **kwargs):
-            n = data.shape[axis]
-            lpad = int((size - n) // 2)
-            rpad = int(size - n - lpad)
-            pad_widths = [(0, 0)] * data.ndim
-            pad_widths[axis] = (lpad, rpad)
-            return np.pad(data, pad_widths,
-                          mode=kwargs.get("mode", "constant"),
-                          constant_values=kwargs.get("constant_values", 0))
 
-try:
-    from librosa.util import normalize as _librosa_normalize
-except ImportError:
-    try:
-        from librosa import normalize as _librosa_normalize
-    except ImportError:
-        def _librosa_normalize(S, norm=np.inf, axis=0, threshold=None, fill=None):
-            if norm is None:
-                return S
-            if norm == np.inf:
-                length = np.abs(S).max(axis=axis, keepdims=True)
-            elif norm == -np.inf:
-                length = np.abs(S).min(axis=axis, keepdims=True)
-            else:
-                length = np.sum(np.abs(S) ** norm, axis=axis, keepdims=True) ** (1.0 / norm)
-            if threshold is not None:
-                length = np.maximum(length, threshold)
-            length = np.where(length == 0, 1.0, length)
-            return S / length
+def pad_center(data, size, axis=-1, **kwargs):
+    n = data.shape[axis]
+    lpad = int((size - n) // 2)
+    rpad = int(size - n - lpad)
+    pad_widths = [(0, 0)] * data.ndim
+    pad_widths[axis] = (lpad, rpad)
+    return np.pad(data, pad_widths,
+                  mode=kwargs.get("mode", "constant"),
+                  constant_values=kwargs.get("constant_values", 0))
 
-try:
-    from librosa.filters import mel as librosa_mel_fn
-except ImportError:
-    from librosa import filters
-    librosa_mel_fn = filters.mel
+
+def _librosa_normalize(S, norm=np.inf, axis=0, threshold=None, fill=None):
+    if norm is None:
+        return S
+    if norm == np.inf:
+        length = np.abs(S).max(axis=axis, keepdims=True)
+    elif norm == -np.inf:
+        length = np.abs(S).min(axis=axis, keepdims=True)
+    else:
+        length = np.sum(np.abs(S) ** norm, axis=axis, keepdims=True) ** (1.0 / norm)
+    if threshold is not None:
+        length = np.maximum(length, threshold)
+    length = np.where(length == 0, 1.0, length)
+    return S / length
+
+
+def _hz_to_mel(frequencies, htk=False):
+    """Convert Hz to Mel scale."""
+    frequencies = np.asarray(frequencies, dtype=np.float64)
+    if htk:
+        return 2595.0 * np.log10(1.0 + frequencies / 700.0)
+    # Slaney formula
+    f_min = 0.0
+    f_sp = 200.0 / 3
+    min_log_hz = 1000.0
+    min_log_mel = (min_log_hz - f_min) / f_sp
+    logstep = np.log(6.4) / 27.0
+    mels = np.where(
+        frequencies >= min_log_hz,
+        min_log_mel + np.log(np.maximum(frequencies, 1e-10) / min_log_hz) / logstep,
+        (frequencies - f_min) / f_sp,
+    )
+    return mels
+
+
+def _mel_to_hz(mels, htk=False):
+    """Convert Mel scale to Hz."""
+    mels = np.asarray(mels, dtype=np.float64)
+    if htk:
+        return 700.0 * (10.0 ** (mels / 2595.0) - 1.0)
+    f_min = 0.0
+    f_sp = 200.0 / 3
+    min_log_hz = 1000.0
+    min_log_mel = (min_log_hz - f_min) / f_sp
+    logstep = np.log(6.4) / 27.0
+    freqs = np.where(
+        mels >= min_log_mel,
+        min_log_hz * np.exp(logstep * (mels - min_log_mel)),
+        f_min + f_sp * mels,
+    )
+    return freqs
+
+
+def librosa_mel_fn(*, sr, n_fft, n_mels=128, fmin=0.0, fmax=None, htk=False,
+                   norm=None, dtype=np.float32):
+    """Pure-numpy mel filterbank (replaces librosa.filters.mel)."""
+    if fmax is None:
+        fmax = float(sr) / 2
+
+    n_mels = int(n_mels)
+    weights = np.zeros((n_mels, 1 + n_fft // 2), dtype=dtype)
+
+    # Mel-spaced centre frequencies
+    fftfreqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+    min_mel = _hz_to_mel(fmin, htk=htk)
+    max_mel = _hz_to_mel(fmax, htk=htk)
+    mels = np.linspace(min_mel, max_mel, n_mels + 2)
+    mel_f = _mel_to_hz(mels, htk=htk)
+
+    fdiff = np.diff(mel_f)
+    ramps = np.subtract.outer(mel_f, fftfreqs)
+
+    for i in range(n_mels):
+        lower = -ramps[i] / fdiff[i]
+        upper = ramps[i + 2] / fdiff[i + 1]
+        weights[i] = np.maximum(0, np.minimum(lower, upper))
+
+    if norm == "slaney":
+        # Slaney-style normalization: area = 1 for each filter
+        enorm = 2.0 / (mel_f[2:n_mels + 2] - mel_f[:n_mels])
+        weights *= enorm[:, np.newaxis]
+
+    return weights
 
 
 # ── STFT (pure PyTorch, no librosa STFT) ──────────────────────────────────────

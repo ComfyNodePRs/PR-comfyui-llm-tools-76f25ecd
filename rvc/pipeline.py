@@ -20,13 +20,6 @@ import threading
 import time
 from typing import Optional
 
-# ── Numba JIT workaround for Python 3.13 + librosa ────────────────────────────
-# numba's np.empty(dtype=bool) JIT compilation is broken on 3.13.
-# Disabling JIT before librosa imports avoids the crash entirely.
-if sys.version_info >= (3, 13):
-    os.environ.setdefault("NUMBA_DISABLE_JIT", "1")
-
-import librosa
 import numpy as np
 import scipy.signal as signal
 import torch
@@ -34,6 +27,17 @@ import torch.nn.functional as F
 
 from .config import Config
 from .pitch_extraction import FeatureExtractor, _change_rms, _load_index
+
+# ── audio resampling (no librosa / no numba) ──────────────────────────────────
+
+def _resample(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+    """Resample using scipy.signal.resample_poly (no numba dependency)."""
+    if orig_sr == target_sr:
+        return audio
+    from math import gcd
+    g = gcd(orig_sr, target_sr)
+    return signal.resample_poly(audio, target_sr // g, orig_sr // g)
+
 
 # ── butter high-pass (removes DC / very low rumble) ───────────────────────────
 _BH, _AH = signal.butter(N=5, Wn=48, btype="high", fs=16000)
@@ -351,7 +355,7 @@ class VC(FeatureExtractor):
 
         # Optional resample
         if resample_sr >= 16000 and tgt_sr != resample_sr:
-            audio_out = librosa.resample(audio_out, orig_sr=tgt_sr, target_sr=resample_sr)
+            audio_out = _resample(audio_out, tgt_sr, resample_sr)
 
         audio_max = np.abs(audio_out).max() / 0.99
         audio_out = (audio_out * MAX_INT16 / audio_max).astype(np.int16)
@@ -530,7 +534,7 @@ def convert_wav(wav_bytes: bytes,
     # Decode input WAV
     audio, input_sr = _wav_bytes_to_numpy(wav_bytes)
     if input_sr != 16000:
-        audio = librosa.resample(audio, orig_sr=input_sr, target_sr=16000)
+        audio = _resample(audio, input_sr, 16000)
 
     t0 = time.perf_counter()
     audio_out = vc_obj.pipeline(
