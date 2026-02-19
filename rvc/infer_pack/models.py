@@ -369,7 +369,7 @@ class PosteriorEncoder(nn.Module):
 
 class _Encoder(nn.Module):
     def __init__(self, hidden_channels, filter_channels, n_heads, n_layers,
-                 kernel_size=1, p_dropout=0., window_size=4):
+                 kernel_size=1, p_dropout=0., window_size=10):
         super().__init__()
         self.hidden_channels = hidden_channels
         self.filter_channels = filter_channels
@@ -651,7 +651,7 @@ class SynthesizerTrnMs256NSFsid(nn.Module):
                                  gin_channels=gin_channels, sr=sr, is_half=kwargs.get("is_half", False))
         self.enc_q = PosteriorEncoder(spec_channels, inter_channels, hidden_channels, 5, 1, 16,
                                        gin_channels=gin_channels)
-        self.flow = ResidualCouplingBlock(inter_channels, hidden_channels, 5, 1, 4, gin_channels=gin_channels)
+        self.flow = ResidualCouplingBlock(inter_channels, hidden_channels, 5, 1, 3, gin_channels=gin_channels)
         self.emb_g = nn.Embedding(spk_embed_dim, gin_channels)
 
     def remove_weight_norm(self):
@@ -706,7 +706,7 @@ class SynthesizerTrnMs256NSFsid_nono(nn.Module):
                               upsample_kernel_sizes, gin_channels=gin_channels)
         self.enc_q = PosteriorEncoder(spec_channels, inter_channels, hidden_channels, 5, 1, 16,
                                        gin_channels=gin_channels)
-        self.flow = ResidualCouplingBlock(inter_channels, hidden_channels, 5, 1, 4, gin_channels=gin_channels)
+        self.flow = ResidualCouplingBlock(inter_channels, hidden_channels, 5, 1, 3, gin_channels=gin_channels)
         self.emb_g = nn.Embedding(spk_embed_dim, gin_channels)
 
     def remove_weight_norm(self):
@@ -759,7 +759,7 @@ class SynthesizerTrnMs768NSFsid(nn.Module):
                                  is_half=kwargs.get("is_half", False))
         self.enc_q = PosteriorEncoder(spec_channels, inter_channels, hidden_channels, 5, 1, 16,
                                        gin_channels=gin_channels)
-        self.flow = ResidualCouplingBlock(inter_channels, hidden_channels, 5, 1, 4, gin_channels=gin_channels)
+        self.flow = ResidualCouplingBlock(inter_channels, hidden_channels, 5, 1, 3, gin_channels=gin_channels)
         self.emb_g = nn.Embedding(spk_embed_dim, gin_channels)
 
     def remove_weight_norm(self):
@@ -812,7 +812,7 @@ class SynthesizerTrnMs768NSFsid_nono(nn.Module):
                               upsample_kernel_sizes, gin_channels=gin_channels)
         self.enc_q = PosteriorEncoder(spec_channels, inter_channels, hidden_channels, 5, 1, 16,
                                        gin_channels=gin_channels)
-        self.flow = ResidualCouplingBlock(inter_channels, hidden_channels, 5, 1, 4, gin_channels=gin_channels)
+        self.flow = ResidualCouplingBlock(inter_channels, hidden_channels, 5, 1, 3, gin_channels=gin_channels)
         self.emb_g = nn.Embedding(spk_embed_dim, gin_channels)
 
     def remove_weight_norm(self):

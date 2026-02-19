@@ -155,7 +155,27 @@ def _build_net_g(cpt: dict, config: Config, device):
         net_g = Synth(*cfg)
 
     del net_g.enc_q
-    net_g.load_state_dict(cpt["weight"], strict=False)
+    result = net_g.load_state_dict(cpt["weight"], strict=False)
+    if result.unexpected_keys:
+        print(f"[RVC] Unexpected keys (ignored): {result.unexpected_keys[:5]}")
+    size_mismatches = [k for k in result.missing_keys
+                       if "enc_q" not in k]  # enc_q deleted intentionally
+    # Also check for weights that loaded but with wrong shape — these show up as
+    # unexpected (already-filtered) or we can cross-check directly.
+    # Re-examine: load_state_dict strict=False skips shape mismatches silently.
+    # We detect them by comparing loaded weight shapes against checkpoint shapes.
+    bad = []
+    model_sd = net_g.state_dict()
+    for k, v in cpt["weight"].items():
+        if k in model_sd and model_sd[k].shape != v.shape:
+            bad.append(f"  {k}: ckpt={list(v.shape)} model={list(model_sd[k].shape)}")
+    if bad:
+        raise RuntimeError(
+            f"[RVC] Architecture mismatch loading {os.path.basename(str(cpt.get('info','model')))}.\n"
+            + "\n".join(bad[:6])
+            + ("\n  ... and more" if len(bad) > 6 else "")
+            + "\nThis usually means window_size or n_layers is wrong in the model definition."
+        )
     net_g.eval().to(device)
     if config.is_half:
         net_g = net_g.half()
@@ -337,6 +357,15 @@ class VC(FeatureExtractor):
 
 _vc_cache: dict = {}
 _vc_lock = threading.Lock()
+
+
+def clear_cache():
+    """Evict all cached RVC models (call after code changes or on reload)."""
+    with _vc_lock:
+        _vc_cache.clear()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def get_vc(model_path: str,
