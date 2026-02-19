@@ -199,6 +199,8 @@ class SourceModuleHnNSF(nn.Module):
 
     def forward(self, x, upp=None):
         sine_wavs, uv, _ = self.l_sin_gen(x, upp)
+        # Cast to match linear layer dtype (handles float16 models)
+        sine_wavs = sine_wavs.to(self.l_linear.weight.dtype)
         sine_merge = self.l_tanh(self.l_linear(sine_wavs.transpose(1, 2)))
         return sine_merge, None, None
 
