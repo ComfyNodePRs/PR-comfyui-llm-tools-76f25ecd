@@ -201,20 +201,20 @@ def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
     tv = Version(transformers.__version__)
     dtype_kwarg = "dtype" if tv >= Version("4.56.0") else "torch_dtype"
 
-    # NOTE: low_cpu_mem_usage=True causes meta-tensor errors in vibevoice's
-    # acoustic tokenizer __init__ (calls .item() during construction).
-    # We omit it and let transformers load normally — the model is 2GB so
-    # peak RAM usage during load is acceptable.
+    # NOTE: Both low_cpu_mem_usage=True and device_map="cuda" cause transformers
+    # to use meta tensors during model construction, which breaks vibevoice's
+    # acoustic tokenizer __init__ (it calls .item() on a linspace tensor).
+    # Solution: load entirely on CPU first, then move to CUDA after construction.
     model_kwargs = {
         "trust_remote_code": True,
         dtype_kwarg: dtype,
     }
-    if torch.cuda.is_available():
-        model_kwargs["device_map"] = "cuda"
 
     _vv_model = VibeVoiceForConditionalGenerationInference.from_pretrained(
         model_path, **model_kwargs
     )
+    if torch.cuda.is_available():
+        _vv_model = _vv_model.cuda()
     _vv_model.eval()
 
     # Load processor — try from model path first, fall back to from_pretrained
