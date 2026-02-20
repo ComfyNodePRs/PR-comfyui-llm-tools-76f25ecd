@@ -339,9 +339,39 @@ def _load_model(model_name: str = "vibevoice-1.5B"):
     if model_cached and not is_local_path:
         model_kwargs["local_files_only"] = True
 
-    _vv_model = ModelClass.from_pretrained(
-        model_path, **model_kwargs
-    )
+    # Suppress the per-weight tqdm progress bar that floods the console
+    # (thousands of "Loading weights: Materializing param=..." lines).
+    import logging as _logging
+    _hf_logger = _logging.getLogger("transformers.modeling_utils")
+    _prev_level = _hf_logger.level
+    _hf_logger.setLevel(_logging.WARNING)
+    # Monkey-patch tqdm to disable progress bars during weight loading
+    try:
+        import tqdm as _tqdm_mod
+        _orig_tqdm = _tqdm_mod.tqdm
+        _tqdm_mod.tqdm = lambda *a, **kw: (kw.update({"disable": True}), _orig_tqdm(*a, **kw))[1]
+        # Also patch tqdm.auto which transformers often imports
+        try:
+            import tqdm.auto as _tqdm_auto
+            _orig_tqdm_auto = _tqdm_auto.tqdm
+            _tqdm_auto.tqdm = lambda *a, **kw: (kw.update({"disable": True}), _orig_tqdm_auto(*a, **kw))[1]
+        except Exception:
+            _orig_tqdm_auto = None
+    except ImportError:
+        _orig_tqdm = None
+        _orig_tqdm_auto = None
+    try:
+        _vv_model = ModelClass.from_pretrained(
+            model_path, **model_kwargs
+        )
+    finally:
+        _hf_logger.setLevel(_prev_level)
+        if _orig_tqdm is not None:
+            import tqdm as _tqdm_mod
+            _tqdm_mod.tqdm = _orig_tqdm
+        if _orig_tqdm_auto is not None:
+            import tqdm.auto as _tqdm_auto
+            _tqdm_auto.tqdm = _orig_tqdm_auto
     _vv_model.eval()
 
     # Load processor — streaming uses VibeVoiceStreamingProcessor

@@ -1,6 +1,6 @@
 # ComfyUI LLM Tools
 
-A ComfyUI custom node pack providing **local LLM chat**, **text-to-speech (Kokoro TTS)**, and **AI voice conversion (RVC)** — all running locally with no external API keys.
+A ComfyUI custom node pack providing **local LLM chat**, **text-to-speech** (Kokoro TTS + VibeVoice TTS), and **AI voice conversion (RVC)** — all running locally with no external API keys.
 
 ![ComfyUI](https://img.shields.io/badge/ComfyUI-Custom_Nodes-blue)
 ![Python](https://img.shields.io/badge/Python-3.10--3.13-green)
@@ -10,6 +10,7 @@ A ComfyUI custom node pack providing **local LLM chat**, **text-to-speech (Kokor
 
 - **Local LLM Chat** — Load any GGUF model and chat with streaming responses via an interactive UI widget
 - **Kokoro TTS** — High-quality text-to-speech with 40+ voices across 8 languages (English, Japanese, Chinese, Spanish, French, Hindi, Italian, Portuguese)
+- **VibeVoice TTS** — Microsoft's LLM-based TTS (Qwen2.5 backbone + diffusion head); supports 1.5B standard model with voice cloning and 0.5B realtime streaming model
 - **RVC Voice Conversion** — Apply trained RVC v1/v2 voice models to TTS output for custom AI voices
 - **Sentence-by-Sentence TTS** — Audio plays as each sentence is generated, with prefetching for smooth playback
 - **Python 3.13 Compatible** — Vendored RVC package requires no fairseq or librosa
@@ -33,7 +34,16 @@ A ComfyUI custom node pack providing **local LLM chat**, **text-to-speech (Kokor
    ```
    The model (~310 MB) and voice pack auto-download on first use.
 
-4. **(Optional)** Install RVC voice conversion:
+4. **(Optional)** Install VibeVoice TTS:
+   ```bash
+   pip install git+https://github.com/FushionHub/VibeVoice.git --no-deps
+   pip install soundfile diffusers
+   ```
+   The VibeVoice model (~5.4 GB for 1.5B) auto-downloads from HuggingFace on first use and is cached in `ComfyUI/models/TTS/VibeVoice/`. A Qwen2.5 tokenizer (~100 MB) is also downloaded alongside.
+
+   > **Important:** VibeVoice requires **transformers >= 4.51** and has been tested with transformers 5.x. Several site-packages patches are applied automatically at runtime (see [AINotes.md](AINotes.md) for details).
+
+5. **(Optional)** Install RVC voice conversion:
    ```bash
    pip install faiss-cpu praat-parselmouth pyworld torchfcpe soundfile transformers safetensors requests
    ```
@@ -49,6 +59,16 @@ Place `.pth` RVC model files (and optional `.index` files) in `ComfyUI/models/TT
 
 Both RVC v1 (256-dim) and v2 (768-dim) checkpoints are supported, with or without pitch (NSF).
 
+### VibeVoice Models
+Models are downloaded automatically from HuggingFace and cached in `ComfyUI/models/TTS/VibeVoice/`. Available models:
+
+| Model | Size | Description |
+|-------|------|-------------|
+| **vibevoice-1.5B** (default) | ~5.4 GB | Multi-speaker with voice cloning support |
+| vibevoice-realtime-0.5B | ~2.0 GB | Single-speaker, low-latency streaming (experimental) |
+
+Select the model and configure parameters (cfg_scale, seed, inference_steps) via the VV settings button in the chat widget.
+
 ## Nodes
 
 | Node | Description |
@@ -63,7 +83,9 @@ Both RVC v1 (256-dim) and v2 (768-dim) checkpoints are supported, with or withou
 The **LLM Chat Start** node includes a full interactive chat UI with:
 
 - Real-time token streaming via Server-Sent Events
+- TTS engine selector (**Kokoro** or **VibeVoice**)
 - TTS voice selection (Kokoro voices + RVC models in grouped dropdown)
+- VibeVoice settings modal (model, cfg_scale, seed, inference_steps)
 - Three TTS modes: **Off**, **Sentence** (plays as sentences complete), **Full** (plays after entire response)
 - Stop generation, clear chat, and per-message speak buttons
 - Voice and mode settings persist across sessions via localStorage
@@ -81,6 +103,9 @@ The extension adds several HTTP routes to ComfyUI's server:
 | `/kokoro_tts/voices` | GET | List TTS voices + RVC models |
 | `/kokoro_tts/speak` | POST | Generate speech (with optional RVC) |
 | `/kokoro_tts/unload` | POST | Unload TTS model |
+| `/vibevoice_tts/voices` | GET | List VibeVoice models + voices |
+| `/vibevoice_tts/speak` | POST | Generate speech via VibeVoice |
+| `/vibevoice_tts/unload` | POST | Unload VibeVoice model |
 | `/rvc/models` | GET | List RVC voice models |
 
 ## Architecture
@@ -94,6 +119,7 @@ comfyui-llm-tools/
   llm_utils.py             # GGUF parsing & VRAM estimation
   kokoro_tts_node.py       # Kokoro TTS ComfyUI node
   kokoro_tts_server.py     # TTS + RVC HTTP API
+  vibevoice_tts_server.py  # VibeVoice TTS HTTP API
   rvc_server.py            # RVC model scanning & conversion API
   web/js/
     llm_chat_widget.js     # Interactive chat UI widget
@@ -109,17 +135,19 @@ comfyui-llm-tools/
 
 - **Python 3.10+** (tested on 3.12 and 3.13)
 - **PyTorch** (comes with ComfyUI)
-- **CUDA GPU** recommended (CPU works but is slow for RVC)
+- **CUDA GPU** recommended (CPU works but is slow for RVC and VibeVoice)
 - **llama-cpp-python** (required)
-- **kokoro-onnx + onnxruntime** (optional, for TTS)
+- **kokoro-onnx + onnxruntime** (optional, for Kokoro TTS)
+- **vibevoice + diffusers + soundfile** (optional, for VibeVoice TTS)
 - **RVC deps** (optional, see installation above)
 
 ## Credits
 
 - [llama-cpp-python](https://github.com/abetlen/llama-cpp-python) — GGUF model inference
 - [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) — TTS model by Hexgrad
+- [VibeVoice](https://github.com/microsoft/VibeVoice) — Microsoft's LLM-based real-time TTS
 - [RVC-Project](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) — Voice conversion architecture
-- [TTS-Audio-Suite](https://github.com/diodiogod/TTS-Audio-Suite) — Fairseq-free RVC reference (MIT License)
+- [TTS-Audio-Suite](https://github.com/diodiogod/TTS-Audio-Suite) — Fairseq-free RVC reference + VibeVoice reference (MIT License)
 
 ## License
 

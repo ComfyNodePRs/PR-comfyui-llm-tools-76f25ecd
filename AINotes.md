@@ -10,10 +10,265 @@ It captures hard-won knowledge from debugging sessions to prevent repeating mist
 **comfyui-llm-tools** is a ComfyUI custom node pack that combines:
 1. **Local LLM inference** via llama-cpp-python (GGUF models)
 2. **Kokoro TTS** via kokoro-onnx (ONNX Runtime)
-3. **RVC voice conversion** via a vendored `rvc/` subpackage (no fairseq, no librosa)
+3. **VibeVoice TTS** via Microsoft's VibeVoice (Qwen2.5 backbone + diffusion head)
+4. **RVC voice conversion** via a vendored `rvc/` subpackage (no fairseq, no librosa)
 
 The interactive chat widget (`web/js/llm_chat_widget.js`) ties it all together with SSE
-streaming, sentence-by-sentence TTS playback, and RVC voice selection.
+streaming, sentence-by-sentence TTS playback, engine selection (Kokoro or VibeVoice),
+and RVC voice conversion.
+
+---
+
+## VibeVoice TTS Integration
+
+### Overview
+
+VibeVoice is Microsoft's LLM-based TTS system. It uses a Qwen2.5 language model backbone
+with a diffusion head for speech synthesis. Two model variants are supported:
+
+| Model | HF Repo | Architecture | Size | Notes |
+|-------|---------|-------------|------|-------|
+| **vibevoice-1.5B** (default) | `microsoft/VibeVoice-1.5B` | Standard (`VibeVoiceForConditionalGenerationInference`) | ~5.4 GB | Multi-speaker, voice cloning, stable |
+| vibevoice-realtime-0.5B | `microsoft/VibeVoice-Realtime-0.5B` | Streaming (`VibeVoiceStreamingForConditionalGenerationInference`) | ~2.0 GB | Single speaker, uses pre-computed `.pt` voice prompts, experimental |
+
+**The 1.5B standard model is the recommended default.** The 0.5B streaming model produced
+garbled audio despite extensive debugging and is kept as an experimental option.
+
+### Key Files
+
+- **`vibevoice_tts_server.py`** — HTTP API server, model loading/unloading, inference
+- **`web/js/llm_chat_widget.js`** — Chat widget with VibeVoice engine selector and VV settings modal
+- **`__init__.py`** — Registers VibeVoice routes (probes `import vibevoice` first)
+
+### Model Loading Pattern (TTS-Audio-Suite Pattern)
+
+The model is loaded using `device_map="cuda"` which tells transformers to:
+1. Create all tensors on the **meta device** (no memory allocated) during `__init__`
+2. Load checkpoint weights **directly to GPU** from disk (fast, avoids CPU round-trip)
+
+This is critical for fast loading (~5-10s on NVMe SSD vs 60+ seconds without it).
+
+```python
+model_kwargs = {
+    "trust_remote_code": True,
+    dtype_kwarg: dtype,       # "dtype" or "torch_dtype" depending on transformers version
+    "cache_dir": cache_dir,
+    "device_map": target_device,  # "cuda" or "cpu"
+}
+model = ModelClass.from_pretrained(model_path, **model_kwargs)
+```
+
+The `dtype` keyword name is detected via `inspect.signature()` since version-based checks
+are unreliable across transformers releases.
+
+### HuggingFace Cache & Offline Loading
+
+Models are cached in `ComfyUI/models/TTS/VibeVoice/` using HF hub cache structure:
+```
+models--microsoft--VibeVoice-1.5B/snapshots/<hash>/config.json
+models--Qwen--Qwen2.5-1.5B/snapshots/<hash>/tokenizer.json
+```
+
+The `_is_repo_cached()` helper checks this structure. When cache exists,
+`local_files_only=True` is passed to avoid HF HTTP HEAD requests on every restart.
+
+### Voice Sample Requirement (1.5B Model)
+
+The 1.5B standard model **requires** `speech_tensors` (voice samples) — it crashes with
+`AttributeError: 'NoneType' object has no attribute 'to'` if passed `None`.
+
+When no voice reference audio is provided, a synthetic voice sample is generated via
+`_create_synthetic_voice_sample()` (sine waves + formants + envelope). This matches
+the fallback approach used by TTS-Audio-Suite.
+
+```python
+# Always provide voice samples — never pass None
+inputs = processor(
+    [script_text],
+    voice_samples=[[voice_np]],  # voice_np is NEVER None
+    return_tensors="pt",
+    return_attention_mask=True,
+)
+```
+
+### Generation Configuration
+
+Key generation parameters (matching TTS-Audio-Suite / official demo):
+- `bos_token_id=151643` (Qwen2.5 BOS token)
+- `do_sample=False` (deterministic output)
+- `cfg_scale=1.5` (classifier-free guidance — NOT 3.0, that produces artifacts)
+- `inference_steps=10` (DPM solver diffusion steps)
+
+### Audio Output
+
+`speech_outputs` from the model is a **list** with one element per batch sample.
+Each element is already the full concatenated audio. Use `speech_outputs[0]` directly —
+**NOT** `torch.cat(speech_outputs, dim=-1)` which was a major source of garbled audio.
+
+WAV encoding uses `soundfile.write()` with `subtype="FLOAT"` to match the official demo.
+
+---
+
+## VibeVoice Site-Packages Patches (transformers 5.x Compatibility)
+
+VibeVoice's pip package was written for transformers ~4.46. Running it on transformers 5.x
+requires several patches to the installed site-packages files. These are the patches that
+were applied and **MUST be preserved** if VibeVoice is reinstalled.
+
+### The Meta-Tensor Problem
+
+When `device_map="cuda"` is used, transformers creates ALL tensors on the **meta device**
+during `__init__`. Meta tensors have no actual data — they only track shape and dtype.
+Any code that tries to USE tensor data during `__init__` (`.to("cpu")`, `.item()`,
+`.numpy()`, arithmetic operations) will crash with:
+
+```
+NotImplementedError: Cannot copy out of meta tensor; no data!
+```
+
+The fix pattern is to wrap tensor creation in `with torch.device("cpu"):` so those
+specific tensors are created with real data on CPU, even during meta-init.
+
+### Patched Files (in site-packages/vibevoice/)
+
+#### 1. `schedule/dpm_solver.py` — DPMSolverMultistepScheduler.__init__
+
+**Problem:** `self.sigmas = self.sigmas.to("cpu")` on line ~295 crashes on meta tensors.
+Also `torch.linspace`, `torch.cumprod`, `torch.sqrt`, `torch.log` all create meta tensors
+that are used in subsequent arithmetic.
+
+**Fix:** Wrap the entire tensor-creation block (betas, alphas, sigmas, timesteps) with
+`with torch.device("cpu"):`.
+
+```python
+# Force CPU device for all scheduler tensors
+with torch.device("cpu"):
+    if trained_betas is not None:
+        self.betas = torch.tensor(trained_betas, dtype=torch.float32)
+    elif beta_schedule == "linear":
+        self.betas = torch.linspace(...)
+    # ... all tensor ops through self.sigmas ...
+
+# Also wrap timesteps creation:
+with torch.device("cpu"):
+    timesteps = np.linspace(...)
+    self.timesteps = torch.from_numpy(timesteps)
+```
+
+#### 2. `modular/modeling_vibevoice.py` — VibeVoiceModel.__init__
+
+**Problem:** `register_buffer('speech_scaling_factor', torch.tensor(float('nan')))`
+creates a meta tensor buffer.
+
+**Fix:**
+```python
+with torch.device("cpu"):
+    self.register_buffer('speech_scaling_factor', torch.tensor(float('nan')))
+    self.register_buffer('speech_bias_factor', torch.tensor(float('nan')))
+```
+
+#### 3. `modular/modeling_vibevoice_streaming.py` — VibeVoiceStreamingModel.__init__
+
+**Problem:** Same `register_buffer` issue as above.
+
+**Fix:** Same `with torch.device("cpu"):` wrapper.
+
+#### 4. `schedule/timestep_sampler.py` — LogitNormalSampler.__init__
+
+**Problem:** `torch.linspace(0, 1, timesteps)` creates a meta tensor, then `torch.log`,
+`torch.exp` chain on it all produce meta tensors. `.sample()` later calls
+`torch.multinomial(self.prob, ...)` which needs real data.
+
+**Fix:**
+```python
+with torch.device("cpu"):
+    timesteps = torch.linspace(0, 1, timesteps)
+    logit = torch.log(timesteps / (1 - timesteps))
+    self.prob = torch.exp(-0.5 * (logit - m) ** 2 / s ** 2) / (s * math.sqrt(2 * math.pi))
+```
+
+#### 5. `modular/modular_vibevoice_tokenizer.py` — Multiple locations
+
+**Problem:** `torch.linspace` in encoder/decoder `__init__` for drop-path rates, and
+`register_buffer('fix_std', torch.tensor(...))` in VibeVoiceAcousticTokenizer.
+
+**Fix:** All wrapped with `with torch.device("cpu"):`. The encoder/decoder `torch.linspace`
+calls also use `.item()` to extract Python floats, which requires real data.
+
+#### 6. `modular/configuration_vibevoice.py` — num_hidden_layers
+
+**Problem:** transformers 5.x expects `num_hidden_layers` on the top-level config. VibeVoice
+only has it on `decoder_config`.
+
+**Fix:** Runtime monkey-patch in `_apply_transformers_patches()` in `vibevoice_tts_server.py`:
+```python
+if not hasattr(self, "num_hidden_layers"):
+    dc = getattr(self, "decoder_config", None)
+    if dc:
+        self.num_hidden_layers = getattr(dc, "num_hidden_layers", 24)
+```
+
+#### 7. `modular/modeling_vibevoice_inference.py` — Multiple transformers 5.x changes
+
+- `tie_weights()` signature changed to accept `**kwargs`
+- `_prepare_cache_for_generation` gained an `assistant_model` parameter in 4.56+
+- `_prepare_generation_config` signature changed — detected and adapted at runtime
+
+#### 8. `modular/modular_vibevoice_text_tokenizer.py` — Tokenizer import
+
+**Problem:** `tokenization_qwen2_fast` moved in newer transformers versions.
+
+**Fix:** Try/except import with fallback to `transformers.models.qwen2.tokenization_qwen2_fast`.
+
+#### 9. `modular/modeling_vibevoice_streaming_inference.py` — EOS threshold
+
+**Problem:** The EOS classifier threshold was set to 0.95, preventing the model from ever
+stopping generation naturally.
+
+**Fix:** Reverted to 0.5 (matches reference implementation).
+
+### If VibeVoice Gets Reinstalled
+
+If you `pip install vibevoice` again, **all site-packages patches will be lost**. You must
+re-apply them. The easiest way is to search this document for each file name and re-apply
+the described changes.
+
+Files that need patching after reinstall:
+1. `vibevoice/schedule/dpm_solver.py`
+2. `vibevoice/modular/modeling_vibevoice.py`
+3. `vibevoice/modular/modeling_vibevoice_streaming.py`
+4. `vibevoice/schedule/timestep_sampler.py`
+5. `vibevoice/modular/modular_vibevoice_tokenizer.py`
+6. `vibevoice/modular/configuration_vibevoice.py`
+7. `vibevoice/modular/modeling_vibevoice_inference.py`
+8. `vibevoice/modular/modular_vibevoice_text_tokenizer.py`
+9. `vibevoice/modular/modeling_vibevoice_streaming_inference.py`
+
+---
+
+## VibeVoice 0.5B Streaming Model — Known Issues
+
+The 0.5B realtime/streaming model was extensively debugged but **never produced clear audio**.
+Issues found and fixed (but audio remained garbled):
+
+1. **DynamicCache format mismatch:** Voice `.pt` files saved with transformers <5.0 use
+   `key_cache`/`value_cache` lists; transformers 5.0+ expects `.layers` list of `DynamicLayer`.
+   Fixed with `_migrate_dynamic_cache()`.
+
+2. **`torch.cat(speech_outputs, dim=-1)`** was concatenating across batch samples instead
+   of using `speech_outputs[0]`.
+
+3. **`max_new_tokens=2048`** forced generation past the natural end. Changed to `None`.
+
+4. **EOS threshold 0.95** prevented natural stopping. Reverted to 0.5.
+
+5. **Manual int16 WAV encoding** was lossy. Switched to soundfile float32.
+
+6. **cfg_scale=3.0** was too high. Changed to 1.5.
+
+Despite all these fixes, the streaming model's audio was still garbled/jumbled. The 1.5B
+standard model is recommended instead. If someone wants to debug the 0.5B model further,
+the code path is preserved in `_generate_streaming()`.
 
 ---
 
@@ -117,7 +372,9 @@ Two models auto-download on first RVC use:
 
 ## Bugs That Were Fixed (Don't Re-Introduce These)
 
-### 1. SineGen Phase Algorithm
+### RVC Bugs
+
+#### 1. SineGen Phase Algorithm
 **Wrong:** Naive `torch.cumsum(f0 / sr)` causes phase drift and clicking artifacts.
 **Right:** Official RVC uses `torch.fmod`-based phase accumulation with `rad_acc`:
 ```python
@@ -126,59 +383,112 @@ rad_acc = rad2.cumsum(dim=1).fmod(1.0).to(f0)
 rad += F.pad(rad_acc, (0, 0, 1, 0), mode="constant")
 ```
 
-### 2. SineGen Axis Convention
+#### 2. SineGen Axis Convention
 **Wrong:** `f0[:, None]` then treating as `(B, 1, T)` channels-first.
 **Right:** `f0.unsqueeze(-1)` to get `(B, T, 1)` then `_f02sine` produces `(B, T*upp, dim)`.
 The output flows through `SourceModuleHnNSF.l_linear` which expects features in the last dim.
 
-### 3. TextEncoder Embedding Scaling
+#### 3. TextEncoder Embedding Scaling
 **Wrong:** Missing `x = x * math.sqrt(self.hidden_channels)` after embedding lookup.
 **Right:** Standard transformer scaling. Without it, attention scores are ~13.8x too small
 (sqrt(192) for typical RVC), completely distorting the model output.
 
-### 4. WaveNet Gating Function
+#### 4. WaveNet Gating Function
 **Wrong:** `x[:, :H, :] * sigmoid(x[:, H:, :])` — missing tanh, activations unbounded.
 **Right:** `tanh(x[:, :H, :]) * sigmoid(x[:, H:, :])` — standard LSTM-style gating.
 
-### 5. Relative Position Embeddings in Attention
+#### 5. Relative Position Embeddings in Attention
 **Wrong:** `emb_rel_k` and `emb_rel_v` parameters loaded from checkpoint but never used.
 **Right:** Must augment attention scores with relative position logits and add relative
 position values to the output. See `_MultiHeadAttention._attention()` for the full
 implementation including helper methods: `_get_relative_embeddings`,
 `_relative_position_to_absolute_position`, `_absolute_position_to_relative_position`.
 
-### 6. ResidualCouplingBlock Reverse Path
+#### 6. ResidualCouplingBlock Reverse Path
 **Wrong (original port):** `flow(x, ...)[0]` — indexes into tensor batch dim, corrupting output.
 **Right:** `ret = flow(x, ...); x = ret[0] if isinstance(ret, tuple) else ret`.
 In the official code, all flow layers always return tuples even in reverse mode, so
 `x, _ = flow(...)` works. Our implementation handles both cases defensively.
 
-### 7. ResidualCouplingBlock n_layers
+#### 7. ResidualCouplingBlock n_layers
 **Wrong:** `n_layers=4` in ResidualCouplingBlock WN.
 **Right:** `n_layers=3`. Determined by inspecting checkpoint: `res_skip_layers.2` exists
 but `res_skip_layers.3` doesn't. Shape: `[192]` = hidden_channels (last layer).
 
-### 8. _Encoder window_size
+#### 8. _Encoder window_size
 **Wrong:** `window_size=4` (default from VITS).
 **Right:** `window_size=10` for RVC v2. Determined from checkpoint weight shape:
 `emb_rel_k` shape `[1, 21, 96]` = `[1, 2*window_size+1, k_channels]`.
 
-### 9. SourceModuleHnNSF `is_half` parameter
+#### 9. SourceModuleHnNSF `is_half` parameter
 **Wrong:** Constructor didn't accept `is_half` keyword.
 **Right:** `GeneratorNSF` passes `is_half=is_half` to it; must accept even if unused.
 
-### 10. Pitch Tensor Dtype
+#### 10. Pitch Tensor Dtype
 **Wrong:** `f0_coarse` as `np.int16` -> `torch.ShortTensor` for embedding lookup.
 **Right:** Cast to `np.int64` before `torch.from_numpy()`. Embeddings require Long/Int.
 
-### 11. Float16 Model Dtype Mismatch
+#### 11. Float16 Model Dtype Mismatch
 **Wrong:** Model in `.half()` but input `feats`, `pitchf` stay float32.
 **Right:** Cast `feats` and `pitchf` to `target_dtype` before `net_g.infer()`.
 Also cast `sine_wavs` in `SourceModuleHnNSF` to match `l_linear.weight.dtype`.
 
+### VibeVoice Bugs
+
+#### 12. speech_outputs Extraction
+**Wrong:** `torch.cat(output.speech_outputs, dim=-1)` — concatenates across batch samples.
+**Right:** `output.speech_outputs[0]` — each element is already the full audio for one sample.
+
+#### 13. speech_tensors=None Crash (1.5B)
+**Wrong:** Passing `voice_samples=None` to the 1.5B model.
+**Right:** Always provide a voice sample. Use `_create_synthetic_voice_sample()` as fallback.
+
+#### 14. cfg_scale Too High
+**Wrong:** `cfg_scale=3.0` produces distorted audio.
+**Right:** `cfg_scale=1.5` (matches official demo and TTS-Audio-Suite).
+
+#### 15. max_new_tokens=2048 (Streaming Model)
+**Wrong:** Forces generation to continue past the natural end, producing garbage audio.
+**Right:** `max_new_tokens=None` — let the model compute its own limit.
+
+#### 16. EOS Threshold 0.95 (Streaming Model)
+**Wrong:** Almost never triggers, model runs until max_new_tokens.
+**Right:** Threshold of 0.5 (matches reference).
+
+#### 17. Meta-Tensor Crashes with device_map
+**Wrong:** VibeVoice's `__init__` methods use `torch.linspace`, `.to("cpu")`, `.item()` etc.
+which crash when transformers uses meta-init with `device_map="cuda"`.
+**Right:** Wrap all tensor creation in `__init__` with `with torch.device("cpu"):`.
+See "VibeVoice Site-Packages Patches" section above for all locations.
+
+#### 18. torch_dtype vs dtype Kwarg
+**Wrong:** Using version-based threshold checks (`if tv >= Version("4.52.0")`) to decide
+between `torch_dtype` and `dtype` — breaks when intermediate versions behave differently.
+**Right:** `inspect.signature(ModelClass.from_pretrained)` to check actual parameter names.
+
+#### 19. HuggingFace Re-downloading on Every Restart
+**Wrong:** Not setting `local_files_only=True` even when model is cached. HF does HTTP HEAD
+requests to check for updates, adding 10-30s of network delay.
+**Right:** Check `_is_repo_cached()` and set `local_files_only=True` when cache exists.
+
 ---
 
 ## File-by-File Notes
+
+### `vibevoice_tts_server.py`
+- **Model registry** maps friendly names ("vibevoice-1.5B") to HF repo IDs and architecture
+- **`_load_model()`** handles model + processor loading with cache detection, offline mode,
+  device_map, and dtype detection. Protected by `_vv_lock` threading lock.
+- **`_generate_standard()`** — 1.5B/7B model inference. Always provides voice samples.
+  Sets `bos_token_id=151643`, `do_sample=False`, validates NaN/Inf in inputs.
+- **`_generate_streaming()`** — 0.5B model inference. Uses pre-computed `.pt` voice prompts.
+  Migrates DynamicCache format for transformers 5.x compatibility.
+- **`_write_wav_bytes()`** — Uses soundfile float32 WAV. Falls back to manual int16 PCM.
+- **`_create_synthetic_voice_sample()`** — Sine wave + formant voice sample fallback.
+- **`_migrate_dynamic_cache()`** — Converts old DynamicCache (key_cache/value_cache lists)
+  to new format (layers list of DynamicLayer objects).
+- **`_apply_transformers_patches()`** — Runtime monkey-patches for VibeVoiceConfig and
+  GenerationMixin API changes in transformers 5.x.
 
 ### `rvc/pipeline.py`
 - **`convert_wav()`** is the main public API. Takes raw WAV bytes, returns WAV bytes.
@@ -233,14 +543,23 @@ Also cast `sine_wavs` in `SourceModuleHnNSF` to match `l_linear.weight.dtype`.
 
 ### `web/js/llm_chat_widget.js`
 - Sentence splitting regex: `/[^]*?(?:[.!?]["\u201d]?(?:\s|$)|\n\n)/g`
+- TTS engine selector switches between Kokoro and VibeVoice
+- VibeVoice settings modal (accessible via gear icon) configures: model, cfg_scale, seed, inference_steps
 - TTS mode and voice selection persist in `localStorage` with keys like
-  `llm_chat_tts_mode`, `llm_chat_tts_voice`.
+  `llm_chat_tts_mode`, `llm_chat_tts_voice`, `llm_chat_tts_engine`, `llm_chat_vv_model`.
 - The voice dropdown uses `<optgroup>` to separate Kokoro voices from RVC models.
 - Session IDs prevent stale sentence queue playback after new messages.
 
 ---
 
 ## Development Tips
+
+### Testing VibeVoice Changes
+After modifying `vibevoice_tts_server.py`, restart ComfyUI. The model is cached in memory
+via global `_vv_model`. To force a reload, either restart or call `/vibevoice_tts/unload`.
+
+After modifying site-packages patches, you MUST restart Python entirely (not just reload
+modules) because Python caches imported modules.
 
 ### Testing RVC Changes
 After modifying any `rvc/` code, you must restart ComfyUI. The models are cached in memory.
@@ -259,15 +578,27 @@ and their expected vs actual shapes. This saved hours during development.
 4. **Don't use naive cumsum for SineGen phase** — use fmod-based accumulation
 5. **Always return tuples from flow layers** — ResidualCouplingBlock expects them
 6. **Cast tensors to model dtype before inference** when `is_half=True`
+7. **Don't reinstall vibevoice without re-applying patches** — see patch list above
+8. **Don't pass `voice_samples=None` to VibeVoice 1.5B** — it crashes
+9. **Don't use `torch.cat` on `speech_outputs`** — use index `[0]` directly
+10. **Don't use version-based checks for transformers API** — use `inspect.signature()`
 
 ### Reference Repositories
+- **Official VibeVoice:** https://github.com/microsoft/VibeVoice
+  - `vibevoice/modular/` — model definitions, configs, tokenizers
+  - `vibevoice/schedule/` — DPM solver scheduler
+  - `vibevoice/processor/` — audio/text processors
+- **TTS-Audio-Suite:** https://github.com/diodiogod/TTS-Audio-Suite
+  - `engines/vibevoice_engine/vibevoice_engine.py` — reference loading/inference pattern
+  - Uses `device_map="cuda"`, always provides voice samples, `bos_token_id=151643`
+  - Only supports standard (1.5B/7B) models, not the streaming 0.5B
+- **FushionHub VibeVoice fork:** https://github.com/FushionHub/VibeVoice
+  - Community fork with streaming model support and additional voices
+  - Install with `--no-deps` to avoid pulling unnecessary dependencies
 - **Official RVC:** https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI
   - `infer/lib/infer_pack/models.py` — ground truth for model architecture
   - `infer/lib/infer_pack/modules.py` — WN, Flip, ResidualCouplingLayer
   - `infer/modules/vc/pipeline.py` — inference pipeline reference
-- **TTS-Audio-Suite:** https://github.com/diodiogod/TTS-Audio-Suite
-  - MIT-licensed fairseq-free RVC port (our starting point)
-  - Has several bugs vs official RVC (SineGen, WaveNet gating, missing sqrt scaling)
 - **VITS original:** https://github.com/jaywalnut310/vits
   - Foundation architecture for RVC synthesizer
 
@@ -279,6 +610,7 @@ and their expected vs actual shapes. This saved hours during development.
 |---------|------------------|----------------|
 | LLM Chat | `llama-cpp-python` | None (GGUF models manual) |
 | Kokoro TTS | `kokoro-onnx`, `onnxruntime` | Kokoro model + voices (~310MB) |
+| VibeVoice TTS | `vibevoice`, `diffusers`, `soundfile` | VibeVoice model (~5.4GB), Qwen2.5 tokenizer (~100MB) |
 | RVC | `faiss-cpu`, `transformers`, `safetensors`, `soundfile`, `requests` | content-vec (~400MB), rmvpe.pt (~180MB) |
 | RVC (optional F0) | `praat-parselmouth`, `pyworld`, `torchfcpe` | None |
 | Core (always present) | `torch`, `numpy`, `scipy`, `aiohttp` | N/A (from ComfyUI) |
