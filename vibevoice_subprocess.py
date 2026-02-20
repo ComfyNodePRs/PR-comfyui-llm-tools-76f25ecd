@@ -413,7 +413,7 @@ def _generate_streaming(text: str, voice: str, cfg_scale: float, device):
     all_prefilled_outputs = torch.load(voice_path, map_location=device, weights_only=False)
 
     if not text.strip().lower().startswith("speaker"):
-        script_text = f"Speaker 0: {text}"
+        script_text = f"Speaker 1: {text}"
     else:
         script_text = text
 
@@ -489,7 +489,7 @@ def _generate_standard(text: str, voice_ref: bytes | None, cfg_scale: float, dev
         voice_np = _create_synthetic_voice_sample(0)
 
     if not text.strip().lower().startswith("speaker"):
-        script_text = f"Speaker 0: {text}"
+        script_text = f"Speaker 1: {text}"
     else:
         script_text = text
 
