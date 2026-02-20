@@ -213,15 +213,22 @@ def _is_repo_cached(repo_id: str, cache_dir: str) -> bool:
 
 def _apply_transformers_patches():
     """
-    Apply the same compatibility patches that TTS-Audio-Suite uses to handle
-    API changes in transformers > 4.51.3. Safe to call multiple times.
+    Apply compatibility patches for VibeVoice with transformers 5.x.
+
+    Based on TTS-Audio-Suite's transformers_compatibility.py approach.
+    Safe to call multiple times — each patch is guarded by a sentinel flag.
+
+    Patches applied:
+      1. VibeVoiceConfig.num_hidden_layers — adds missing attribute from decoder_config
+      2. DynamicCache .key_cache/.value_cache — adds compatibility properties so
+         VibeVoice's old-style cache access (.key_cache[i], .value_cache[i]) works
+         with transformers 5.x's new DynamicCache that uses .layers[i].keys/.values
     """
     try:
-        import transformers
-        from packaging.version import Version
-        tv = Version(transformers.__version__)
+        import transformers  # noqa: F401
 
         # Patch 1: num_hidden_layers missing from VibeVoiceConfig
+        # (transformers 4.51.3+ DynamicCache init requires decoder_config.num_hidden_layers)
         try:
             from vibevoice.modular.modular_vibevoice_config import VibeVoiceConfig
             if not hasattr(VibeVoiceConfig, "_patched_num_hidden_layers"):
@@ -234,25 +241,63 @@ def _apply_transformers_patches():
                             self.num_hidden_layers = getattr(dc, "num_hidden_layers", 24)
                 VibeVoiceConfig.__init__ = _patched_init
                 VibeVoiceConfig._patched_num_hidden_layers = True
-        except Exception:
-            pass
+                log.info("[patch] VibeVoiceConfig.num_hidden_layers — OK")
+        except Exception as e:
+            log.debug(f"[patch] VibeVoiceConfig.num_hidden_layers — skipped: {e}")
 
-        # Patch 2: _prepare_cache_for_generation signature change in 4.56+
-        if tv >= Version("4.56.0"):
-            try:
-                from transformers.generation import utils as gen_utils
-                _orig_prepare = gen_utils.GenerationMixin._prepare_cache_for_generation
-                import inspect
-                sig = inspect.signature(_orig_prepare)
-                params = list(sig.parameters.keys())
-                if "assistant_model" in params:
-                    def _patched_prepare(self, generation_config, tokenizer,
-                                         assistant_model, input_ids, attributes_to_cache, model_kwargs):
-                        return _orig_prepare(self, generation_config, tokenizer,
-                                              input_ids, attributes_to_cache, model_kwargs)
-                    gen_utils.GenerationMixin._prepare_cache_for_generation = _patched_prepare
-            except Exception:
-                pass
+        # Patch 2: DynamicCache .key_cache / .value_cache compatibility properties
+        # Transformers 5.x stores cache in .layers[i].keys/.values instead of
+        # .key_cache[i]/.value_cache[i].  VibeVoice's generate() code uses the old
+        # format.  Rather than patching every access site in VibeVoice, we add
+        # .key_cache and .value_cache as property getters on DynamicCache itself,
+        # so any code using the old API continues to work transparently.
+        # (From TTS-Audio-Suite's patch_dynamic_cache_key_value_cache)
+        try:
+            from transformers.cache_utils import DynamicCache
+            if not hasattr(DynamicCache, "_vibevoice_cache_patched"):
+                original_cache_init = DynamicCache.__init__
+
+                def _patched_cache_init(self, *args, **kwargs):
+                    if not hasattr(self, '_key_cache'):
+                        self._key_cache = []
+                    if not hasattr(self, '_value_cache'):
+                        self._value_cache = []
+                    try:
+                        original_cache_init(self, *args, **kwargs)
+                    except AttributeError as e:
+                        if "property" in str(e) and "no setter" in str(e):
+                            pass  # expected — the new properties handle it
+                        else:
+                            raise
+
+                def _key_cache_getter(self):
+                    if hasattr(self, '_key_cache') and self._key_cache:
+                        return self._key_cache
+                    # Fall through to .layers for transformers 5.x
+                    if hasattr(self, 'layers') and self.layers:
+                        return [layer.keys for layer in self.layers]
+                    return []
+
+                def _key_cache_setter(self, value):
+                    self._key_cache = value
+
+                def _value_cache_getter(self):
+                    if hasattr(self, '_value_cache') and self._value_cache:
+                        return self._value_cache
+                    if hasattr(self, 'layers') and self.layers:
+                        return [layer.values for layer in self.layers]
+                    return []
+
+                def _value_cache_setter(self, value):
+                    self._value_cache = value
+
+                DynamicCache.__init__ = _patched_cache_init
+                DynamicCache.key_cache = property(_key_cache_getter, _key_cache_setter)
+                DynamicCache.value_cache = property(_value_cache_getter, _value_cache_setter)
+                DynamicCache._vibevoice_cache_patched = True
+                log.info("[patch] DynamicCache .key_cache/.value_cache properties — OK")
+        except Exception as e:
+            log.debug(f"[patch] DynamicCache properties — skipped: {e}")
 
     except ImportError:
         pass
@@ -504,10 +549,15 @@ def _migrate_dynamic_cache(obj):
         if hasattr(obj, 'layers') and obj.layers is not None and len(getattr(obj, 'layers', [])) > 0:
             return obj
         # Old format → convert
-        key_cache = getattr(obj, 'key_cache', None)
-        value_cache = getattr(obj, 'value_cache', None)
+        # NOTE: Since we patch DynamicCache.key_cache as a property (see
+        # _apply_transformers_patches), we must read from __dict__ directly to
+        # find the old-format list attributes that torch.load() deserialized.
+        # The property getter would return [] because .layers is empty/missing.
+        _dict = getattr(obj, '__dict__', {})
+        key_cache = _dict.get('key_cache', None) or _dict.get('_key_cache', None)
+        value_cache = _dict.get('value_cache', None) or _dict.get('_value_cache', None)
+        from transformers.cache_utils import DynamicLayer
         if key_cache is not None and value_cache is not None and len(key_cache) > 0:
-            from transformers.cache_utils import DynamicLayer
             layers = []
             for k, v in zip(key_cache, value_cache):
                 layer = DynamicLayer()
@@ -518,11 +568,11 @@ def _migrate_dynamic_cache(obj):
             obj.layers = layers
             obj.layer_class_to_replicate = None
             obj.offloading = False
-            # Clean up old attributes
-            if hasattr(obj, 'key_cache'):
-                del obj.key_cache
-            if hasattr(obj, 'value_cache'):
-                del obj.value_cache
+            # Clean up old instance attributes from __dict__ (the class-level
+            # property means we can't use `del obj.key_cache` directly).
+            for attr in ('key_cache', 'value_cache', '_key_cache', '_value_cache'):
+                if attr in _dict:
+                    del _dict[attr]
             log.info(f"  Migrated DynamicCache: {len(layers)} layers")
         elif not hasattr(obj, 'layers'):
             # Empty cache — just initialize with the new structure

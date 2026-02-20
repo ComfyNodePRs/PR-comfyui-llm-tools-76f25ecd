@@ -211,8 +211,24 @@ if not hasattr(self, "num_hidden_layers"):
 #### 7. `modular/modeling_vibevoice_inference.py` — Multiple transformers 5.x changes
 
 - `tie_weights()` signature changed to accept `**kwargs`
-- `_prepare_cache_for_generation` gained an `assistant_model` parameter in 4.56+
+- `_prepare_cache_for_generation` gained an `assistant_model` parameter in 4.56+, then
+  lost it again in 5.0. VibeVoice code detects the correct signature via `inspect.signature()`
+  and calls with 5 or 6 params accordingly.
 - `_prepare_generation_config` signature changed — detected and adapted at runtime
+- **`KeyError: 'past_key_values'`** in the `speech_start` handler (line ~571): When
+  `refresh_negative=True` (default), the negative forward pass is skipped on regular steps.
+  But the `speech_start` event handler tried to access `negative_model_kwargs['past_key_values']`
+  which doesn't exist until after the first negative forward pass. Fixed with:
+  ```python
+  neg_pkv = negative_model_kwargs.get('past_key_values', None)
+  if neg_pkv is not None:
+      # ... cache manipulation ...
+  ```
+  Same guard applied at the non-diffusion cache correction site (line ~634).
+- **DynamicCache format detection**: Both cache manipulation sites now have dual-format
+  access: check `hasattr(neg_pkv, 'layers')` for transformers 5.x first, then fall back
+  to `.key_cache`/`.value_cache` for older versions. With the global DynamicCache property
+  patch (see below), the `.key_cache`/`.value_cache` branch also works on transformers 5.x.
 
 #### 8. `modular/modular_vibevoice_text_tokenizer.py` — Tokenizer import
 
@@ -226,6 +242,33 @@ if not hasattr(self, "num_hidden_layers"):
 stopping generation naturally.
 
 **Fix:** Reverted to 0.5 (matches reference implementation).
+
+### DynamicCache Global Property Patch (Runtime, in vibevoice_tts_server.py)
+
+In addition to the per-site patches in `modeling_vibevoice_inference.py`, we apply a
+**global DynamicCache monkey-patch** at runtime in `_apply_transformers_patches()`. This
+adds `.key_cache` and `.value_cache` as property getters/setters on `DynamicCache` itself:
+
+```python
+DynamicCache.key_cache = property(_key_cache_getter, _key_cache_setter)
+DynamicCache.value_cache = property(_value_cache_getter, _value_cache_setter)
+```
+
+The getters check `self._key_cache` first (for direct assignment), then fall through to
+`[layer.keys for layer in self.layers]` for transformers 5.x format. This means ANY code
+in VibeVoice that accesses `.key_cache[i]` or `.value_cache[i]` will transparently work
+without needing per-site patching.
+
+**This approach is borrowed from TTS-Audio-Suite's `transformers_compatibility.py`** and is
+the most robust fix — it catches cache access sites we may have missed.
+
+### Console Log Spam Suppression
+
+The `from_pretrained()` call with `device_map` produces thousands of "Loading weights:
+Materializing param=..." tqdm progress lines. We suppress these at load time by:
+1. Setting `transformers.modeling_utils` logger to WARNING level
+2. Monkey-patching `tqdm.tqdm` and `tqdm.auto.tqdm` with `disable=True`
+3. Restoring both in a `finally` block
 
 ### If VibeVoice Gets Reinstalled
 
@@ -471,6 +514,24 @@ between `torch_dtype` and `dtype` — breaks when intermediate versions behave d
 requests to check for updates, adding 10-30s of network delay.
 **Right:** Check `_is_repo_cached()` and set `local_files_only=True` when cache exists.
 
+#### 20. KeyError: 'past_key_values' in speech_start Handler
+**Wrong:** `negative_model_kwargs['past_key_values']` assumes the key always exists.
+When `refresh_negative=True` (default), the negative forward pass is skipped on regular
+steps, so `past_key_values` doesn't exist until after the first negative forward.
+**Right:** `neg_pkv = negative_model_kwargs.get('past_key_values', None)` + guard.
+
+#### 21. DynamicCache .key_cache/.value_cache Missing in transformers 5.x
+**Wrong:** VibeVoice accesses `cache.key_cache[i]` / `cache.value_cache[i]` which don't
+exist in transformers 5.x's DynamicCache (replaced by `.layers[i].keys`/`.values`).
+**Right:** Two-layer fix: (a) Global property patch on DynamicCache that adds
+`.key_cache`/`.value_cache` as compatibility properties, (b) Per-site dual-format
+detection in `modeling_vibevoice_inference.py` as a belt-and-suspenders approach.
+
+#### 22. Console Log Spam from Weight Loading
+**Wrong:** Thousands of "Loading weights: Materializing param=..." tqdm lines fill console.
+**Right:** Monkey-patch `tqdm.tqdm`/`tqdm.auto.tqdm` with `disable=True` and set
+`transformers.modeling_utils` logger to WARNING during `from_pretrained()`.
+
 ---
 
 ## File-by-File Notes
@@ -487,8 +548,11 @@ requests to check for updates, adding 10-30s of network delay.
 - **`_create_synthetic_voice_sample()`** — Sine wave + formant voice sample fallback.
 - **`_migrate_dynamic_cache()`** — Converts old DynamicCache (key_cache/value_cache lists)
   to new format (layers list of DynamicLayer objects).
-- **`_apply_transformers_patches()`** — Runtime monkey-patches for VibeVoiceConfig and
-  GenerationMixin API changes in transformers 5.x.
+- **`_apply_transformers_patches()`** — Runtime monkey-patches applied before model loading:
+  1. `VibeVoiceConfig.num_hidden_layers` — adds missing attribute from `decoder_config`
+  2. `DynamicCache .key_cache/.value_cache` — adds compatibility properties so VibeVoice's
+     old-style cache access works transparently with transformers 5.x's `.layers` format.
+     Based on TTS-Audio-Suite's `patch_dynamic_cache_key_value_cache()` approach.
 
 ### `rvc/pipeline.py`
 - **`convert_wav()`** is the main public API. Takes raw WAV bytes, returns WAV bytes.
@@ -590,6 +654,9 @@ and their expected vs actual shapes. This saved hours during development.
   - `vibevoice/processor/` — audio/text processors
 - **TTS-Audio-Suite:** https://github.com/diodiogod/TTS-Audio-Suite
   - `engines/vibevoice_engine/vibevoice_engine.py` — reference loading/inference pattern
+  - `engines/vibevoice_engine/transformers_compatibility.py` — DynamicCache property patch,
+    `_prepare_cache_for_generation` signature adapter, `num_hidden_layers` config fix.
+    Our DynamicCache property patch in `_apply_transformers_patches()` is based on this.
   - Uses `device_map="cuda"`, always provides voice samples, `bos_token_id=151643`
   - Only supports standard (1.5B/7B) models, not the streaming 0.5B
 - **FushionHub VibeVoice fork:** https://github.com/FushionHub/VibeVoice
