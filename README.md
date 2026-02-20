@@ -12,7 +12,8 @@ A ComfyUI custom node pack providing **local LLM chat**, **text-to-speech** (Kok
 - **Kokoro TTS** — High-quality text-to-speech with 40+ voices across 8 languages (English, Japanese, Chinese, Spanish, French, Hindi, Italian, Portuguese)
 - **VibeVoice TTS** — Microsoft's LLM-based TTS (Qwen2.5 backbone + diffusion head); supports 1.5B standard model with voice cloning and 0.5B realtime streaming model
 - **RVC Voice Conversion** — Apply trained RVC v1/v2 voice models to TTS output for custom AI voices
-- **Sentence-by-Sentence TTS** — Audio plays as each sentence is generated, with prefetching for smooth playback
+- **Streaming Audio** — VibeVoice audio starts playing within seconds via chunked PCM streaming + Web Audio API (no waiting for full generation)
+- **Sentence-by-Sentence TTS** — Audio plays as each sentence is generated, with prefetching for smooth playback (Kokoro), or streaming for instant start (VibeVoice)
 - **Python 3.13 Compatible** — Vendored RVC package requires no fairseq or librosa
 
 ## Installation
@@ -87,6 +88,7 @@ The **LLM Chat Start** node includes a full interactive chat UI with:
 - TTS voice selection (Kokoro voices + RVC models in grouped dropdown)
 - VibeVoice settings modal (model, cfg_scale, seed, inference_steps)
 - Three TTS modes: **Off**, **Sentence** (plays as sentences complete), **Full** (plays after entire response)
+- **Streaming playback** for VibeVoice — audio starts within ~1-2s via Web Audio API instead of waiting for full generation
 - Stop generation, clear chat, and per-message speak buttons
 - Voice and mode settings persist across sessions via localStorage
 
@@ -104,7 +106,8 @@ The extension adds several HTTP routes to ComfyUI's server:
 | `/kokoro_tts/speak` | POST | Generate speech (with optional RVC) |
 | `/kokoro_tts/unload` | POST | Unload TTS model |
 | `/vibevoice_tts/voices` | GET | List VibeVoice models + voices |
-| `/vibevoice_tts/speak` | POST | Generate speech via VibeVoice |
+| `/vibevoice_tts/speak` | POST | Generate speech via VibeVoice (full WAV) |
+| `/vibevoice_tts/speak-stream` | POST | Stream speech as chunked float32 PCM |
 | `/vibevoice_tts/unload` | POST | Unload VibeVoice model |
 | `/rvc/models` | GET | List RVC voice models |
 
@@ -138,7 +141,7 @@ comfyui-llm-tools/
 
 - **Python 3.10+** (tested on 3.12 and 3.13)
 - **PyTorch** (comes with ComfyUI)
-- **CUDA GPU** recommended (CPU works but is slow for RVC and VibeVoice)
+- **CUDA GPU** recommended (automatically falls back to CPU if GPU is incompatible)
 - **llama-cpp-python** (required)
 - **kokoro-onnx + onnxruntime** (optional, for Kokoro TTS)
 - **vibevoice + diffusers + soundfile** (optional, for VibeVoice TTS)

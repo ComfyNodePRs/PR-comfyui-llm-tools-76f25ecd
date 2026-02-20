@@ -479,13 +479,10 @@ def _generate_streaming(text: str, voice: str, cfg_scale: float, device):
     log.info(f"Using voice: {voice} from {voice_path}")
     all_prefilled_outputs = torch.load(voice_path, map_location=device, weights_only=False)
 
-    if not text.strip().lower().startswith("speaker"):
-        script_text = f"Speaker 1: {text}"
-    else:
-        script_text = text
-
+    # Pass plain text — process_input_with_cached_prompt tokenizes the text
+    # directly, so any "Speaker N:" prefix would be spoken aloud by the model.
     inputs = _vv_proc.process_input_with_cached_prompt(
-        text=script_text,
+        text=text,
         cached_prompt=all_prefilled_outputs,
         padding=True,
         return_tensors="pt",
@@ -753,13 +750,10 @@ class VVRequestHandler(BaseHTTPRequestHandler):
                             voice_path = voices[voice]
                             all_prefilled = torch.load(voice_path, map_location=device, weights_only=False)
 
-                            if not text.strip().lower().startswith("speaker"):
-                                script_text = f"Speaker 1: {text}"
-                            else:
-                                script_text = text
-
+                            # Pass plain text — process_input_with_cached_prompt
+                            # tokenizes directly; any "Speaker N:" would be spoken aloud.
                             inputs = _vv_proc.process_input_with_cached_prompt(
-                                text=script_text,
+                                text=text,
                                 cached_prompt=all_prefilled,
                                 padding=True,
                                 return_tensors="pt",

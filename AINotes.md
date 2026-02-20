@@ -14,8 +14,8 @@ It captures hard-won knowledge from debugging sessions to prevent repeating mist
 4. **RVC voice conversion** via a vendored `rvc/` subpackage (no fairseq, no librosa)
 
 The interactive chat widget (`web/js/llm_chat_widget.js`) ties it all together with SSE
-streaming, sentence-by-sentence TTS playback, engine selection (Kokoro or VibeVoice),
-and RVC voice conversion.
+streaming, sentence-by-sentence TTS playback, streaming audio playback (VibeVoice via
+Web Audio API), engine selection (Kokoro or VibeVoice), and RVC voice conversion.
 
 ---
 
@@ -86,6 +86,44 @@ vibevoice_tts_server.py  ──HTTP proxy──►  vibevoice_subprocess.py
 changed how sharded models are loaded. VibeVoice's checkpoint format is incompatible —
 `lm_head.weight` goes missing and hundreds of layers report "not sharded". No amount of
 monkey-patching can fix this because the issue is deep in `from_pretrained()`.
+
+### Streaming Audio Architecture
+
+VibeVoice supports real-time audio streaming — audio starts playing within ~1-2s of generation
+starting, instead of waiting for the full WAV to be generated (which can take 10-30s for long text).
+
+**Three-layer architecture:**
+
+```
+Layer 1: Subprocess (vibevoice_subprocess.py)
+  - AudioStreamer (from vibevoice.modular.streamer) receives chunks during model.generate()
+  - Background thread runs model.generate(audio_streamer=streamer)
+  - Main thread iterates streamer.get_stream(0), writes float32 PCM via HTTP chunked encoding
+  - Each chunk is a torch tensor of float32 audio samples at 24kHz
+
+Layer 2: Proxy (vibevoice_tts_server.py)
+  - aiohttp StreamResponse forwards raw bytes from subprocess to browser
+  - urllib.request.urlopen handles chunked decoding transparently
+  - Passes X-Sample-Rate header from subprocess
+
+Layer 3: Browser (llm_chat_widget.js)
+  - fetch() to /vibevoice_tts/speak-stream, read via response.body.getReader()
+  - Create/reuse AudioContext at 24kHz sample rate
+  - As float32 PCM chunks arrive: copy into aligned ArrayBuffer, create AudioBuffer
+  - Schedule AudioBufferSourceNode.start(scheduledEnd) for gapless playback
+  - MIN_CHUNK_SAMPLES=512 to avoid scheduling tiny fragments
+  - AbortController for clean stop (cancels fetch + stops all scheduled nodes)
+```
+
+**When streaming is used:**
+- VibeVoice engine selected AND no RVC model selected AND browser supports ReadableStream+AudioContext
+- `shouldStreamTTS()` checks all three conditions
+- Falls back to `fetchTTSBlob()` + `playBlob()` (full WAV) when any condition is false
+
+**Why no RVC with streaming:**
+RVC voice conversion needs the complete audio to process (resampling, HuBERT features, FAISS
+retrieval, VITS synthesis). It can't work on partial chunks. When RVC is selected, the browser
+uses the non-streaming `/speak` endpoint which returns a complete WAV after RVC processing.
 
 ### Model Loading Pattern
 
@@ -580,6 +618,52 @@ detection in `modeling_vibevoice_inference.py` as a belt-and-suspenders approach
 **Right:** Monkey-patch `tqdm.tqdm`/`tqdm.auto.tqdm` with `disable=True` and set
 `transformers.modeling_utils` logger to WARNING during `from_pretrained()`.
 
+#### 23. "Speaker N:" Prefix Spoken Aloud
+**Wrong:** Wrapping text in `"Speaker 0: hello"` or `"Speaker 1: hello"` before passing to
+the processor — the model reads "speaker zero" or "speaker one" as part of the speech.
+**Root cause:** Both VibeVoice processors encode the entire input string as literal text tokens:
+- **1.5B (`_process_single`)**: Line 275 encodes `f" Speaker {speaker_id}:{speaker_text}\n"`
+  into the token stream. The `_parse_script()` method requires "Speaker N:" format and raises
+  `ValueError` for plain text.
+- **0.5B (`process_input_with_cached_prompt`)**: Line 233 directly tokenizes the full input
+  string: `self.tokenizer.encode(text_input.strip() + "\n")`. Any "Speaker N:" prefix gets
+  tokenized as regular text tokens.
+**Fix (1.5B):** Monkey-patch `_process_single()` via `_patch_processor_no_speaker_prefix()` to
+bypass `_parse_script()` entirely and encode just the raw text without any speaker label. Pass
+plain text (no wrapping) to the processor.
+**Fix (0.5B):** Simply pass plain text — do NOT wrap in "Speaker 1:" since
+`process_input_with_cached_prompt` tokenizes the full string directly.
+**Key insight:** TTS-Audio-Suite passes raw text to the processor without any Speaker prefix,
+confirming this is the correct approach.
+
+#### 24. Windows HF Cache Symlinks (WinError 1463)
+**Wrong:** Using `Path.exists()` or `Path.is_dir()` on HuggingFace cache directories on Windows.
+**Root cause:** HuggingFace Hub creates symlinks in its cache structure (`snapshots/<hash>` →
+`blobs/<hash>`). Windows requires Developer Mode or admin privileges for symlinks. When symlinks
+are broken/inaccessible, `.exists()` and `.is_dir()` raise `OSError: [WinError 1463]` instead
+of returning `False`.
+**Fix:** `_safe_exists()` and `_safe_is_dir()` helper functions that wrap the calls in
+`try/except OSError` and return `False` on symlink errors. Used in `_find_local_model()`,
+`_is_repo_cached()`, and `_scan_local_models()`.
+
+#### 25. CUDA Capability Mismatch (GPU Fallback)
+**Wrong:** Trusting `torch.cuda.is_available()` to mean CUDA is functional. On older GPUs
+(e.g., GTX 1080 = sm_61), PyTorch may be compiled for newer architectures (sm_75+).
+`torch.cuda.is_available()` returns `True` but actual CUDA operations fail with
+`RuntimeError: no kernel image is available for execution on the device`.
+**Fix:** Test actual CUDA functionality before using it:
+```python
+cuda_ok = False
+if torch.cuda.is_available():
+    try:
+        _test = torch.zeros(1, device="cuda")
+        del _test
+        cuda_ok = True
+    except Exception as e:
+        log.warning(f"CUDA available but not functional, falling back to CPU: {e}")
+```
+Use `"cuda" if cuda_ok else "cpu"` for device selection. VibeVoice runs fine on CPU (just slower).
+
 ---
 
 ## File-by-File Notes
@@ -605,20 +689,30 @@ detection in `modeling_vibevoice_inference.py` as a belt-and-suspenders approach
 - **Standalone HTTP server** using stdlib `http.server` (zero extra deps in subprocess)
 - **`sys.path.insert(0, deps_dir)`** before any imports — transformers 4.51.3 from vv_deps
 - **Version assertion**: Exits if transformers version doesn't start with "4."
+- **CUDA capability check**: Tests actual CUDA functionality with `torch.zeros(1, device="cuda")`
+  at startup. Falls back to CPU if GPU is incompatible (e.g., sm_61 vs sm_75+ PyTorch build).
 - **Model registry** maps friendly names to HF repo IDs and architecture classes
-- **`_load_model()`** — Same logic as before but NO patches needed (native transformers 4.51.3)
+- **`_safe_exists()` / `_safe_is_dir()`** — Wrappers around `Path.exists()` / `Path.is_dir()`
+  that catch `OSError` from broken Windows HF cache symlinks (WinError 1463).
+- **`_load_model()`** — Same logic as before but NO patches needed (native transformers 4.51.3).
+  Applies `_patch_processor_no_speaker_prefix()` after loading for standard (non-streaming) arch.
 - **`_generate_standard()`** — 1.5B model inference. Always provides voice samples.
-  Sets `bos_token_id=151643`, `do_sample=False`.
+  Sets `bos_token_id=151643`, `do_sample=False`. Passes plain text (no "Speaker N:" wrapping).
 - **`_generate_streaming()`** — 0.5B model inference. Uses pre-computed `.pt` voice prompts.
+  Passes plain text (no "Speaker N:" wrapping) — `process_input_with_cached_prompt` tokenizes
+  the full string directly.
 - **`_write_wav_bytes()`** — Uses soundfile float32 WAV. Falls back to manual int16 PCM.
 - **`_create_synthetic_voice_sample()`** — Sine wave + formant voice sample fallback.
 - **`_patch_processor_no_speaker_prefix()`** — Monkey-patches `_process_single()` on the
-  1.5B processor to encode text WITHOUT "Speaker N:" prefix in the token stream. This fixes
-  the model reading "Speaker zero" aloud. Applied after processor loads for non-streaming arch.
+  1.5B processor to encode text WITHOUT "Speaker N:" prefix in the token stream. Bypasses
+  `_parse_script()` entirely and builds the token sequence directly from raw text. Applied
+  after processor loads for non-streaming arch.
 - **`_handle_speak_stream()`** — Streaming endpoint (`POST /speak-stream`). Uses VibeVoice's
   `AudioStreamer` to get audio chunks during generation. Runs `model.generate()` in a background
   thread, streams float32 PCM chunks via HTTP chunked transfer encoding. Works with both 1.5B
-  and 0.5B models (both support `audio_streamer` parameter).
+  and 0.5B models (both support `audio_streamer` parameter). Plain text only, no Speaker prefix.
+- **`_find_local_model()` / `_is_repo_cached()` / `_scan_local_models()`** — All use safe
+  path helpers to handle broken Windows symlinks gracefully.
 - **Endpoints**: `GET /health`, `POST /speak`, `POST /speak-stream`, `POST /unload`, `GET /voices`
 - **Port 0 binding** — OS picks free ephemeral port, announced via stdout
 
@@ -718,6 +812,18 @@ curl --no-buffer -X POST http://127.0.0.1:<port>/speak-stream \
 # The .pcm file is raw float32 at 24kHz — play with: ffplay -f f32le -ar 24000 test_stream.pcm
 ```
 
+### Windows Compatibility Notes
+- **HuggingFace cache symlinks**: Windows blocks symlinks without Developer Mode. All path
+  operations on HF cache directories MUST use `_safe_exists()` / `_safe_is_dir()` to catch
+  `OSError: [WinError 1463]`. Never use bare `.exists()` or `.is_dir()` on cache paths.
+- **CUDA compatibility**: ComfyUI portable bundles may include PyTorch compiled for sm_75+
+  while the user's GPU is sm_61 (GTX 1080). `torch.cuda.is_available()` returns True but
+  actual operations fail. Always test with `torch.zeros(1, device="cuda")` before assuming
+  CUDA works.
+- **Subprocess spawning**: Use `sys.executable` to get the correct Python path from ComfyUI's
+  embedded Python. The subprocess inherits the parent's environment but uses `--deps-dir` for
+  its own isolated transformers.
+
 ### Testing RVC Changes
 After modifying any `rvc/` code, you must restart ComfyUI. The models are cached in memory.
 If you only changed model architecture code, also call `clear_cache()` or delete the cached
@@ -739,12 +845,19 @@ and their expected vs actual shapes. This saved hours during development.
 8. **Don't pass `voice_samples=None` to VibeVoice 1.5B** — it crashes
 9. **Don't use `torch.cat` on `speech_outputs`** — use index `[0]` directly
 10. **Don't use version-based checks for transformers API** — use `inspect.signature()`
-11. **Don't wrap text in "Speaker N:" for 1.5B model** — the processor's `_process_single()`
-    encodes "Speaker N:" as text tokens that the model reads aloud. Our monkey-patch
-    (`_patch_processor_no_speaker_prefix`) removes the prefix from the token stream.
-    The 0.5B streaming model still needs "Speaker 1:" because it uses a different processor method.
+11. **Don't wrap text in "Speaker N:" for ANY model** — both processors encode it as literal
+    text tokens. For 1.5B: `_process_single()` tokenizes `" Speaker N: text\n"` — our
+    monkey-patch removes the prefix. For 0.5B: `process_input_with_cached_prompt()` tokenizes
+    the entire input string directly — so pass plain text, never wrap in "Speaker N:".
 12. **Don't set `Transfer-Encoding: chunked` manually in aiohttp** — aiohttp handles chunked
     encoding automatically with `StreamResponse.write()`. The header is for documentation only.
+13. **Don't use bare `.exists()` / `.is_dir()` on HF cache paths** — Windows raises OSError
+    on broken symlinks instead of returning False. Always use `_safe_exists()` / `_safe_is_dir()`.
+14. **Don't trust `torch.cuda.is_available()`** — test actual CUDA functionality with
+    `torch.zeros(1, device="cuda")` in a try/except before using GPU.
+15. **Don't use `Float32Array(buffer, byteOffset, length)` on unaligned buffers** — when
+    combining Uint8Array chunks from ReadableStream, the backing ArrayBuffer may not be 4-byte
+    aligned. Always copy into an aligned `new ArrayBuffer(usable)` first.
 
 ### Reference Repositories
 - **Official VibeVoice:** https://github.com/microsoft/VibeVoice
