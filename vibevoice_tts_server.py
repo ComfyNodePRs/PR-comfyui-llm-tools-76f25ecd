@@ -273,11 +273,7 @@ def _load_model(model_name: str = "vibevoice-1.5B"):
 
     _apply_transformers_patches()
 
-    from vibevoice.processor.vibevoice_processor import VibeVoiceProcessor
-
     import torch
-    from packaging.version import Version
-    import transformers
 
     model_path = _resolve_model_path(model_name)
     log.info(f"Loading VibeVoice model: {model_name} from {model_path}")
@@ -300,32 +296,11 @@ def _load_model(model_name: str = "vibevoice-1.5B"):
             else torch.float16 if torch.cuda.is_available() \
             else torch.float32
 
-    # transformers ≥ 4.51 started deprecating torch_dtype in favour of dtype
-    tv = Version(transformers.__version__)
-    dtype_kwarg = "dtype" if tv >= Version("4.51.0") else "torch_dtype"
-
-    # ── Work around meta-tensor initialization ──────────────────────────
-    # Newer transformers (≥4.52) unconditionally wraps model construction
-    # in `torch.device("meta")` (see `get_init_context`).  VibeVoice's
-    # sub-modules call .item() / .to("cpu") on tensors created during
-    # __init__, which is impossible on meta tensors.
-    #
-    # Fix: temporarily override `get_init_context` on the model class so
-    # it only sets the dtype context — **not** the meta-device context.
-    # The model is then constructed with real tensors on CPU, and we move
-    # it to CUDA afterwards.  This uses ~2 GB more RAM during init but
-    # avoids patching every vibevoice source file.
-    from transformers.modeling_utils import local_torch_dtype
-
-    _orig_get_init_context = ModelClass.get_init_context
-
-    @classmethod
-    def _no_meta_init_context(cls, _dtype, is_quantized, _is_ds_init_called):
-        """Return init contexts WITHOUT torch.device('meta')."""
-        contexts = [local_torch_dtype(_dtype, cls.__name__)]
-        return contexts
-
-    ModelClass.get_init_context = _no_meta_init_context
+    # Detect whether from_pretrained accepts `dtype` (new) or `torch_dtype` (old).
+    # Version checks are unreliable, so just inspect the actual signature.
+    import inspect as _insp
+    _fp_sig = _insp.signature(ModelClass.from_pretrained)
+    dtype_kwarg = "dtype" if "dtype" in _fp_sig.parameters else "torch_dtype"
 
     cache_dir = str(_get_cache_dir())
 
@@ -350,24 +325,23 @@ def _load_model(model_name: str = "vibevoice-1.5B"):
     else:
         log.info("Model not cached — will download from HuggingFace")
 
+    # ── Use device_map for fast loading (TTS-Audio-Suite pattern) ────
+    # device_map lets transformers use meta-init + direct-to-device weight
+    # loading, avoiding the slow CPU-allocate → load → .cuda() round-trip.
+    target_device = "cuda" if torch.cuda.is_available() else "cpu"
+
     model_kwargs = {
         "trust_remote_code": True,
         dtype_kwarg: dtype,
         "cache_dir": cache_dir,
+        "device_map": target_device,
     }
     if model_cached and not is_local_path:
         model_kwargs["local_files_only"] = True
 
-    try:
-        _vv_model = ModelClass.from_pretrained(
-            model_path, **model_kwargs
-        )
-    finally:
-        # Restore original so other models are unaffected
-        ModelClass.get_init_context = _orig_get_init_context
-
-    if torch.cuda.is_available():
-        _vv_model = _vv_model.cuda()
+    _vv_model = ModelClass.from_pretrained(
+        model_path, **model_kwargs
+    )
     _vv_model.eval()
 
     # Load processor — streaming uses VibeVoiceStreamingProcessor
@@ -469,6 +443,8 @@ def generate_speech(text: str,
             pass
 
         torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed(seed)
 
         if _vv_arch == "streaming":
             return _generate_streaming(text, voice, cfg_scale, device)
