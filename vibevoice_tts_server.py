@@ -69,6 +69,22 @@ VIBEVOICE_MODELS = {
 _MODELS_DIR_NAMES = ["TTS/vibevoice", "TTS/VibeVoice", "vibevoice", "VibeVoice"]
 
 
+def _get_cache_dir() -> Path:
+    """Return the local cache directory for VibeVoice model downloads.
+
+    Uses ComfyUI/models/TTS/VibeVoice/ so that HuggingFace downloads are
+    stored alongside other ComfyUI models instead of in the system-wide
+    ~/.cache/huggingface directory.
+    """
+    try:
+        import folder_paths
+        base = Path(folder_paths.base_path) / "models" / "TTS" / "VibeVoice"
+    except Exception:
+        base = Path(__file__).resolve().parent / "models" / "VibeVoice"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
 def _find_voice_dirs() -> list[Path]:
     """Return directories that may contain voice .pt files."""
     dirs = []
@@ -272,9 +288,12 @@ def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
 
     ModelClass.get_init_context = _no_meta_init_context
 
+    cache_dir = str(_get_cache_dir())
+
     model_kwargs = {
         "trust_remote_code": True,
         dtype_kwarg: dtype,
+        "cache_dir": cache_dir,
     }
 
     try:
@@ -293,20 +312,22 @@ def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
     if arch == "streaming":
         from vibevoice.processor.vibevoice_streaming_processor import VibeVoiceStreamingProcessor
         try:
-            _vv_proc = VibeVoiceStreamingProcessor.from_pretrained(model_path, trust_remote_code=True)
+            _vv_proc = VibeVoiceStreamingProcessor.from_pretrained(
+                model_path, trust_remote_code=True, cache_dir=cache_dir)
         except Exception:
             _vv_proc = VibeVoiceStreamingProcessor.from_pretrained(
                 VIBEVOICE_MODELS.get(model_name, {}).get("repo", model_path),
-                trust_remote_code=True,
+                trust_remote_code=True, cache_dir=cache_dir,
             )
     else:
         from vibevoice.processor.vibevoice_processor import VibeVoiceProcessor
         try:
-            _vv_proc = VibeVoiceProcessor.from_pretrained(model_path, trust_remote_code=True)
+            _vv_proc = VibeVoiceProcessor.from_pretrained(
+                model_path, trust_remote_code=True, cache_dir=cache_dir)
         except Exception:
             _vv_proc = VibeVoiceProcessor.from_pretrained(
                 VIBEVOICE_MODELS.get(model_name, {}).get("repo", model_path),
-                trust_remote_code=True,
+                trust_remote_code=True, cache_dir=cache_dir,
             )
 
     _vv_name = model_name
@@ -349,7 +370,7 @@ def generate_speech(text: str,
                     model_name: str = "vibevoice-realtime-0.5B",
                     voice: str = "en-Carter_man",
                     voice_ref: bytes | None = None,
-                    cfg_scale: float = 1.3,
+                    cfg_scale: float = 3.0,
                     seed: int = 42,
                     inference_steps: int = 20) -> tuple[bytes, int]:
     """
@@ -502,8 +523,8 @@ def _generate_streaming(text: str, voice: str, cfg_scale: float, device) -> tupl
         "cfg_scale":    cfg_scale,
         "generation_config": {"do_sample": False},
         "all_prefilled_outputs": copy.deepcopy(all_prefilled_outputs),
-        "max_new_tokens": None,
-        "verbose": False,
+        "max_new_tokens": 2048,
+        "verbose": True,
     }
 
     with torch.no_grad():
@@ -686,7 +707,7 @@ async def vibevoice_speak(request):
 
     model_name      = data.get("model", "vibevoice-realtime-0.5B")
     voice_name      = data.get("voice", "en-Carter_man")
-    cfg_scale       = float(data.get("cfg_scale", 1.3))
+    cfg_scale       = float(data.get("cfg_scale", 3.0))
     seed            = int(data.get("seed", 42))
     inference_steps = int(data.get("inference_steps", 20))
     rvc_model       = data.get("rvc_model", "").strip()
