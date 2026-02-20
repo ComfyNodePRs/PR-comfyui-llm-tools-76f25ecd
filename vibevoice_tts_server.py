@@ -588,23 +588,23 @@ def _generate_streaming(text: str, voice: str, cfg_scale: float, device) -> tupl
         "cfg_scale":    cfg_scale,
         "generation_config": {"do_sample": False},
         "all_prefilled_outputs": copy.deepcopy(all_prefilled_outputs),
-        "max_new_tokens": 2048,
-        "verbose": False,
-        "show_progress_bar": False,
+        "max_new_tokens": None,     # Let the model compute its own limit
+        "verbose": True,
     }
 
     with torch.no_grad():
         output = _vv_model.generate(**inputs, **generation_kwargs)
 
-    # speech_outputs is a list of tensors
-    if hasattr(output, 'speech_outputs') and output.speech_outputs:
-        audio_tensor = torch.cat(output.speech_outputs, dim=-1)
+    # speech_outputs is a list — one element per batch sample (batch_size=1).
+    # Each element is already the full concatenated audio for that sample.
+    # Reference: outputs.speech_outputs[0] (NOT torch.cat across samples)
+    if hasattr(output, 'speech_outputs') and output.speech_outputs and output.speech_outputs[0] is not None:
+        audio_tensor = output.speech_outputs[0]
     else:
         raise RuntimeError("VibeVoice generate returned no speech outputs")
 
-    audio_np = audio_tensor.squeeze().cpu().float().numpy()
     sample_rate = 24000
-    wav_bytes = _write_wav_bytes(audio_np, sample_rate)
+    wav_bytes = _write_wav_bytes(audio_tensor, sample_rate)
     return wav_bytes, sample_rate
 
 
@@ -658,19 +658,50 @@ def _generate_standard(text: str, voice_ref: bytes | None, cfg_scale: float, dev
     with torch.no_grad():
         output = _vv_model.generate(**inputs, **generation_kwargs)
 
-    audio_tensor = torch.cat(output.speech_outputs, dim=-1)
-    audio_np = audio_tensor.squeeze().cpu().float().numpy()
+    # speech_outputs[0] is the full audio for batch sample 0
+    if hasattr(output, 'speech_outputs') and output.speech_outputs and output.speech_outputs[0] is not None:
+        audio_tensor = output.speech_outputs[0]
+    else:
+        raise RuntimeError("VibeVoice generate returned no speech outputs")
+
     sample_rate = 24000
-    wav_bytes = _write_wav_bytes(audio_np, sample_rate)
+    wav_bytes = _write_wav_bytes(audio_tensor, sample_rate)
     return wav_bytes, sample_rate
 
 
 # ── WAV encoder ────────────────────────────────────────────────────────────────
 
-def _write_wav_bytes(audio: "np.ndarray", sample_rate: int) -> bytes:
-    """Encode float32 [-1,1] numpy array as 16-bit PCM WAV bytes."""
+def _write_wav_bytes(audio, sample_rate: int) -> bytes:
+    """Encode audio tensor/array as WAV bytes using soundfile (float32).
+
+    The reference VibeVoice demo uses ``processor.save_audio()`` which calls
+    ``soundfile.write`` with float32 data.  We replicate that here so the
+    audio encoding is identical to the official demo.  Falls back to manual
+    16-bit PCM if soundfile is not available.
+
+    *audio* can be a ``torch.Tensor`` or ``numpy.ndarray``.
+    """
     import numpy as np
-    audio_int16 = np.clip(audio * 32767, -32768, 32767).astype(np.int16)
+    import torch as _torch
+
+    # Convert to float32 numpy, squeeze batch/channel dims
+    if isinstance(audio, _torch.Tensor):
+        audio_np = audio.float().detach().cpu().numpy()
+    else:
+        audio_np = np.asarray(audio, dtype=np.float32)
+    audio_np = audio_np.squeeze()
+
+    # Use soundfile for high-fidelity float32 WAV (matches reference demo)
+    try:
+        import soundfile as sf
+        buf = io.BytesIO()
+        sf.write(buf, audio_np, sample_rate, format="WAV", subtype="FLOAT")
+        return buf.getvalue()
+    except ImportError:
+        pass
+
+    # Fallback: manual 16-bit PCM WAV
+    audio_int16 = np.clip(audio_np * 32767, -32768, 32767).astype(np.int16)
     data = audio_int16.tobytes()
     num_ch, bps = 1, 16
     byte_rate   = sample_rate * num_ch * bps // 8
