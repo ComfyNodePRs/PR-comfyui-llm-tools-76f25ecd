@@ -47,8 +47,8 @@ _VOICE_DIR = Path(__file__).parent / "voices" / "streaming_model"
 _VOICE_DIR_PKG = Path(__file__).resolve().parents[0]  # this file's dir
 
 # ── Model registry ─────────────────────────────────────────────────────────────
-# Minimal subset matching microsoft/VibeVoice-Realtime-0.5B and the two main
-# variants. We prefer the realtime 0.5B as a lightweight default.
+# We default to the 1.5B standard model — it's more stable with transformers 5.x
+# and well-tested. The 0.5B streaming model is kept as an option.
 VIBEVOICE_MODELS = {
     "vibevoice-realtime-0.5B": {
         "repo":        "microsoft/VibeVoice-Realtime-0.5B",
@@ -260,7 +260,7 @@ def _apply_transformers_patches():
 
 # ── Model load / unload ────────────────────────────────────────────────────────
 
-def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
+def _load_model(model_name: str = "vibevoice-1.5B"):
     """Load VibeVoice model and processor. Must be called inside _vv_lock."""
     global _vv_model, _vv_proc, _vv_name, _vv_arch
 
@@ -285,7 +285,7 @@ def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
 
     # Determine architecture: streaming (Realtime-0.5B) vs standard (1.5B, 7B)
     model_info = VIBEVOICE_MODELS.get(model_name, {})
-    arch = model_info.get("arch", "streaming")   # default to streaming for realtime
+    arch = model_info.get("arch", "standard")     # default to standard (1.5B/7B)
 
     if arch == "streaming":
         from vibevoice.modular.modeling_vibevoice_streaming_inference import (
@@ -300,9 +300,9 @@ def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
             else torch.float16 if torch.cuda.is_available() \
             else torch.float32
 
-    # transformers ≥ 4.52 renamed torch_dtype → dtype; use the new name when available
+    # transformers ≥ 4.51 started deprecating torch_dtype in favour of dtype
     tv = Version(transformers.__version__)
-    dtype_kwarg = "dtype" if tv >= Version("4.52.0") else "torch_dtype"
+    dtype_kwarg = "dtype" if tv >= Version("4.51.0") else "torch_dtype"
 
     # ── Work around meta-tensor initialization ──────────────────────────
     # Newer transformers (≥4.52) unconditionally wraps model construction
@@ -335,8 +335,15 @@ def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
     repo_id = model_info.get("repo", "")
     is_local_path = os.path.isdir(model_path)  # True if _find_local_model found it
     model_cached = is_local_path or (repo_id and _is_repo_cached(repo_id, cache_dir))
-    # Also check if the Qwen tokenizer is cached (needed by the processor)
-    qwen_cached = _is_repo_cached("Qwen/Qwen2.5-0.5B", cache_dir)
+    # Also check if the Qwen tokenizer is cached (needed by the processor).
+    # Streaming 0.5B uses Qwen2.5-0.5B; standard 1.5B/7B uses Qwen2.5-1.5B/7B.
+    if arch == "streaming":
+        qwen_repo = "Qwen/Qwen2.5-0.5B"
+    elif "7b" in model_name.lower():
+        qwen_repo = "Qwen/Qwen2.5-7B"
+    else:
+        qwen_repo = "Qwen/Qwen2.5-1.5B"
+    qwen_cached = _is_repo_cached(qwen_repo, cache_dir)
 
     if model_cached:
         log.info("Model cache found — loading locally (no network)")
@@ -432,7 +439,7 @@ def unload_vibevoice():
 # ── Inference ──────────────────────────────────────────────────────────────────
 
 def generate_speech(text: str,
-                    model_name: str = "vibevoice-realtime-0.5B",
+                    model_name: str = "vibevoice-1.5B",
                     voice: str = "en-Carter_man",
                     voice_ref: bytes | None = None,
                     cfg_scale: float = 1.5,
@@ -609,9 +616,14 @@ def _generate_streaming(text: str, voice: str, cfg_scale: float, device) -> tupl
 
 
 def _generate_standard(text: str, voice_ref: bytes | None, cfg_scale: float, device) -> tuple[bytes, int]:
-    """Generate speech using the standard (non-streaming) model."""
+    """Generate speech using the standard (non-streaming) 1.5B/7B model."""
     import torch
     import numpy as np
+
+    # Ensure bos_token_id is set on generation_config (TTS-Audio-Suite pattern)
+    if hasattr(_vv_model, 'generation_config'):
+        if not hasattr(_vv_model.generation_config, 'bos_token_id') or _vv_model.generation_config.bos_token_id is None:
+            _vv_model.generation_config.bos_token_id = 151643
 
     # Prepare voice reference (may be None for zero-shot)
     voice_np = None
@@ -768,7 +780,7 @@ async def vibevoice_speak(request):
 
     Request JSON:
       text:             string   (required)
-      model:            string   (default "vibevoice-realtime-0.5B")
+      model:            string   (default "vibevoice-1.5B")
       cfg_scale:        float    (default 1.5)
       seed:             int      (default 42)
       inference_steps:  int      (default 10)
@@ -802,7 +814,7 @@ async def vibevoice_speak(request):
     if not text:
         return web.json_response({"error": "No text provided"}, status=400)
 
-    model_name      = data.get("model", "vibevoice-realtime-0.5B")
+    model_name      = data.get("model", "vibevoice-1.5B")
     voice_name      = data.get("voice", "en-Carter_man")
     cfg_scale       = float(data.get("cfg_scale", 1.5))
     seed            = int(data.get("seed", 42))

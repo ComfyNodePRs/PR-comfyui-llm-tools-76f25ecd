@@ -441,7 +441,7 @@ function createChatWidget(node) {
     vvModelSelect.title = "VibeVoice model";
     vvModelSelect.style.display = "none";
     // Placeholder populated after probe
-    const savedVvModel = localStorage.getItem(LS_VVMODEL) || "vibevoice-realtime-0.5B";
+    const savedVvModel = localStorage.getItem(LS_VVMODEL) || "vibevoice-1.5B";
     vvModelSelect.addEventListener("change", () => {
         localStorage.setItem(LS_VVMODEL, vvModelSelect.value);
     });
@@ -933,7 +933,7 @@ function createChatWidget(node) {
     function resolveVoice() {
         const engine      = engineSelect.value || "kokoro";
         const kokoroVoice = voiceSelect.value  || "af_heart";
-        const vvModel     = vvModelSelect.value || "vibevoice-realtime-0.5B";
+        const vvModel     = vvModelSelect.value || "vibevoice-1.5B";
         const rvcModel    = rvcSelect.value     || "";
         return { engine, kokoroVoice, vvModel, rvcModel, langCode: getLangCode(kokoroVoice) };
     }
