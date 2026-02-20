@@ -316,7 +316,7 @@ def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
 
 
 def _unload_model():
-    global _vv_model, _vv_proc, _vv_name
+    global _vv_model, _vv_proc, _vv_name, _vv_arch
     if _vv_model is not None:
         try:
             _vv_model.cpu()
@@ -328,6 +328,7 @@ def _unload_model():
         del _vv_proc
         _vv_proc = None
     _vv_name = None
+    _vv_arch = None
     gc.collect()
     try:
         import torch
@@ -607,6 +608,7 @@ async def vibevoice_speak(request):
         return web.json_response({"error": "No text provided"}, status=400)
 
     model_name      = data.get("model", "vibevoice-realtime-0.5B")
+    voice_name      = data.get("voice", "en-Carter_man")
     cfg_scale       = float(data.get("cfg_scale", 1.3))
     seed            = int(data.get("seed", 42))
     inference_steps = int(data.get("inference_steps", 20))
@@ -620,6 +622,7 @@ async def vibevoice_speak(request):
         wav_bytes, sr = generate_speech(
             text,
             model_name=model_name,
+            voice=voice_name,
             voice_ref=voice_ref_bytes,
             cfg_scale=cfg_scale,
             seed=seed,
