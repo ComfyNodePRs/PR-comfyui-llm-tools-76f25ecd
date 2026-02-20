@@ -54,20 +54,23 @@ produces garbled audio with transformers 5.x due to fundamental changes in weigh
 ```
 ComfyUI Main Process (transformers 5.0.0)
     │
-    │  POST /vibevoice_tts/speak  (from JS widget, unchanged)
+    │  POST /vibevoice_tts/speak    (non-streaming, full WAV)
+    │  POST /vibevoice_tts/speak-stream  (streaming, chunked float32 PCM)
     ▼
 vibevoice_tts_server.py  ──HTTP proxy──►  vibevoice_subprocess.py
     (aiohttp routes)                       (stdlib http.server)
     │                                       │
     │  RVC post-processing                  │  VibeVoice inference
-    │  (stays in main process)              │  (transformers 4.51.3)
+    │  (stays in main process,              │  (transformers 4.51.3)
+    │   non-streaming only)                 │  AudioStreamer for streaming
     │                                       │
     ▼                                       ▼
-  WAV bytes back to JS widget            WAV bytes back to proxy
+  WAV/PCM bytes back to JS widget        WAV/PCM bytes back to proxy
 ```
 
 **Key design decisions:**
-- **Frontend sees the same endpoints** — zero changes needed in `llm_chat_widget.js`
+- **Frontend uses streaming when available** — `fetchTTSStream()` for VibeVoice (no RVC),
+  falls back to `fetchTTSBlob()` + `playBlob()` for Kokoro or VibeVoice+RVC
 - **`vv_deps/` directory**: Contains transformers 4.51.3, accelerate 1.6.0, tokenizers 0.21.0,
   huggingface-hub 0.30.2 installed via `pip install --target=vv_deps --no-deps`
 - **`sys.path.insert(0, deps_dir)`** in subprocess before ANY imports makes old transformers
@@ -591,6 +594,10 @@ detection in `modeling_vibevoice_inference.py` as a belt-and-suspenders approach
 - **`_proxy_get()`** — Forward GET to subprocess via urllib
 - **Route handlers** (`vibevoice_speak`, `vibevoice_unload`, `vibevoice_voices`) — same
   signatures as before, now proxy to subprocess. Voice reference forwarded as base64.
+- **`vibevoice_speak_stream`** — Streaming proxy route (`POST /vibevoice_tts/speak-stream`).
+  Opens chunked HTTP connection to subprocess `/speak-stream`, forwards raw float32 PCM
+  bytes via `aiohttp.StreamResponse`. Passes `X-Sample-Rate` header from subprocess.
+  No RVC support in streaming mode (falls back to non-streaming on browser side).
 - **RVC post-processing** stays in main process (works with transformers 5.x)
 - **`atexit.register(_kill_subprocess)`** — Clean shutdown on ComfyUI exit
 
@@ -605,7 +612,14 @@ detection in `modeling_vibevoice_inference.py` as a belt-and-suspenders approach
 - **`_generate_streaming()`** — 0.5B model inference. Uses pre-computed `.pt` voice prompts.
 - **`_write_wav_bytes()`** — Uses soundfile float32 WAV. Falls back to manual int16 PCM.
 - **`_create_synthetic_voice_sample()`** — Sine wave + formant voice sample fallback.
-- **Endpoints**: `GET /health`, `POST /speak`, `POST /unload`, `GET /voices`
+- **`_patch_processor_no_speaker_prefix()`** — Monkey-patches `_process_single()` on the
+  1.5B processor to encode text WITHOUT "Speaker N:" prefix in the token stream. This fixes
+  the model reading "Speaker zero" aloud. Applied after processor loads for non-streaming arch.
+- **`_handle_speak_stream()`** — Streaming endpoint (`POST /speak-stream`). Uses VibeVoice's
+  `AudioStreamer` to get audio chunks during generation. Runs `model.generate()` in a background
+  thread, streams float32 PCM chunks via HTTP chunked transfer encoding. Works with both 1.5B
+  and 0.5B models (both support `audio_streamer` parameter).
+- **Endpoints**: `GET /health`, `POST /speak`, `POST /speak-stream`, `POST /unload`, `GET /voices`
 - **Port 0 binding** — OS picks free ephemeral port, announced via stdout
 
 ### `rvc/pipeline.py`
@@ -667,6 +681,16 @@ detection in `modeling_vibevoice_inference.py` as a belt-and-suspenders approach
   `llm_chat_tts_mode`, `llm_chat_tts_voice`, `llm_chat_tts_engine`, `llm_chat_vv_model`.
 - The voice dropdown uses `<optgroup>` to separate Kokoro voices from RVC models.
 - Session IDs prevent stale sentence queue playback after new messages.
+- **Streaming TTS** (`fetchTTSStream()`) — Fetches from `/vibevoice_tts/speak-stream`,
+  reads `ReadableStream` of raw float32 PCM, schedules chunks as `AudioBufferSourceNode`
+  via Web Audio API for gapless playback. Audio starts playing within ~1-2s instead of
+  waiting for full generation. Supports `AbortController` for clean stop.
+- **`shouldStreamTTS()`** — Checks if streaming path should be used: requires VibeVoice
+  engine, no RVC model selected, and browser support (`ReadableStream` + `AudioContext`).
+- **`drainQueue()`** — Sentence queue drain loop. Uses streaming path (`fetchTTSStream()`)
+  when `shouldStreamTTS()` is true, otherwise falls back to `fetchTTSBlob()` + `playBlob()`
+  with prefetching. Streaming path doesn't need prefetch since audio starts during generation.
+- **`speakText()`** — Manual speak button handler. Also uses streaming when available.
 
 ---
 
@@ -685,6 +709,13 @@ python vibevoice_subprocess.py --deps-dir vv_deps --cache-dir <path_to_models>
 # Then in another terminal:
 curl -X POST http://127.0.0.1:<port>/speak -H "Content-Type: application/json" \
   -d '{"text":"Hello world","model":"vibevoice-1.5B"}' --output test.wav
+
+# Test streaming endpoint (chunks arrive progressively):
+curl --no-buffer -X POST http://127.0.0.1:<port>/speak-stream \
+  -H "Content-Type: application/json" \
+  -d '{"text":"This is a longer test sentence to verify streaming.","model":"vibevoice-1.5B"}' \
+  --output test_stream.pcm
+# The .pcm file is raw float32 at 24kHz — play with: ffplay -f f32le -ar 24000 test_stream.pcm
 ```
 
 ### Testing RVC Changes
@@ -708,6 +739,12 @@ and their expected vs actual shapes. This saved hours during development.
 8. **Don't pass `voice_samples=None` to VibeVoice 1.5B** — it crashes
 9. **Don't use `torch.cat` on `speech_outputs`** — use index `[0]` directly
 10. **Don't use version-based checks for transformers API** — use `inspect.signature()`
+11. **Don't wrap text in "Speaker N:" for 1.5B model** — the processor's `_process_single()`
+    encodes "Speaker N:" as text tokens that the model reads aloud. Our monkey-patch
+    (`_patch_processor_no_speaker_prefix`) removes the prefix from the token stream.
+    The 0.5B streaming model still needs "Speaker 1:" because it uses a different processor method.
+12. **Don't set `Transfer-Encoding: chunked` manually in aiohttp** — aiohttp handles chunked
+    encoding automatically with `StreamResponse.write()`. The header is for documentation only.
 
 ### Reference Repositories
 - **Official VibeVoice:** https://github.com/microsoft/VibeVoice

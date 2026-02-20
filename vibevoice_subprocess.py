@@ -224,6 +224,65 @@ def _scan_local_models() -> list[str]:
     return found
 
 
+# ── Processor monkey-patch: remove "Speaker N:" from token stream ────────────
+
+def _patch_processor_no_speaker_prefix(proc):
+    """Monkey-patch _process_single() to encode text WITHOUT 'Speaker N:' prefix.
+
+    The stock VibeVoice processor builds the token sequence as:
+        <system prompt> <voice tokens> Text input:\n Speaker 0: hello\n Speech output:\n <speech_start>
+    The model reads "Speaker 0:" aloud. This patch replaces the text input section
+    with just the raw text (no speaker label), so the model only speaks the content.
+    """
+    import re as _re
+
+    def _patched_process_single(text, voice_samples=None):
+        # Strip Speaker prefix if present, otherwise use text as-is
+        if isinstance(text, str):
+            match = _re.match(r'^Speaker\s+(\d+)\s*:\s*(.*)$', text.strip(), _re.IGNORECASE)
+            if match:
+                actual_text = ' ' + match.group(2).strip()
+            else:
+                actual_text = ' ' + text.strip()
+        else:
+            actual_text = ' ' + str(text).strip()
+
+        # Build token sequence matching processor's format but WITHOUT "Speaker N:"
+        system_tokens = proc.tokenizer.encode(proc.system_prompt)
+
+        # Process voice samples
+        if voice_samples:
+            voice_tokens, voice_speech_inputs, voice_speech_masks = proc._create_voice_prompt(
+                voice_samples[:1])
+        else:
+            voice_tokens, voice_speech_inputs, voice_speech_masks = [], [], []
+
+        full_tokens = system_tokens + voice_tokens
+        speech_input_mask = [False] * len(system_tokens) + voice_speech_masks
+
+        # Text input section — just the text, no "Speaker N:" prefix
+        text_header = proc.tokenizer.encode(' Text input:\n', add_special_tokens=False)
+        text_body = proc.tokenizer.encode(f"{actual_text}\n", add_special_tokens=False)
+        full_tokens += text_header + text_body
+        speech_input_mask += [False] * (len(text_header) + len(text_body))
+
+        # Speech output section
+        speech_header = proc.tokenizer.encode(' Speech output:\n', add_special_tokens=False)
+        full_tokens += speech_header + [proc.tokenizer.speech_start_id]
+        speech_input_mask += [False] * (len(speech_header) + 1)
+
+        return {
+            "input_ids": full_tokens,
+            "speech_inputs": voice_speech_inputs if voice_speech_inputs else None,
+            "speech_input_mask": speech_input_mask,
+            "parsed_script": [(0, actual_text)],
+            "all_speakers": [0],
+        }
+
+    proc._process_single = _patched_process_single
+    log.info("[patch] Processor _process_single patched — no 'Speaker N:' in token stream")
+
+
 # ── Model load / unload ──────────────────────────────────────────────────────
 
 def _load_model(model_name: str = "vibevoice-1.5B"):
@@ -321,6 +380,14 @@ def _load_model(model_name: str = "vibevoice-1.5B"):
 
     _vv_name = model_name
     _vv_arch = arch
+
+    # ── Monkey-patch processor to NOT include "Speaker N:" in token stream ──
+    # The stock VibeVoice processor encodes "Speaker 0: <text>" into the token
+    # sequence, and the model reads it aloud ("speaker zero ..."). We patch
+    # _process_single() to encode just the text without the speaker prefix.
+    if arch != "streaming" and hasattr(_vv_proc, '_process_single'):
+        _patch_processor_no_speaker_prefix(_vv_proc)
+
     log.info(f"Loaded in {time.perf_counter() - t0:.1f}s (arch={arch})")
 
 
@@ -488,13 +555,10 @@ def _generate_standard(text: str, voice_ref: bytes | None, cfg_scale: float, dev
     if voice_np is None:
         voice_np = _create_synthetic_voice_sample(0)
 
-    if not text.strip().lower().startswith("speaker"):
-        script_text = f"Speaker 1: {text}"
-    else:
-        script_text = text
-
+    # Pass plain text — our patched _process_single() handles it without
+    # adding "Speaker N:" prefix to the token stream.
     inputs = _vv_proc(
-        [script_text],
+        [text],
         voice_samples=[[voice_np]],
         return_tensors="pt",
         return_attention_mask=True,
@@ -583,6 +647,8 @@ class VVRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/speak":
             self._handle_speak()
+        elif self.path == "/speak-stream":
+            self._handle_speak_stream()
         elif self.path == "/unload":
             self._handle_unload()
         else:
@@ -633,6 +699,193 @@ class VVRequestHandler(BaseHTTPRequestHandler):
             import traceback
             traceback.print_exc()
             self._json_response({"error": str(e)}, 500)
+
+    def _handle_speak_stream(self):
+        """Stream audio chunks as raw float32 PCM as they're generated."""
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_length)
+            data = json.loads(body)
+
+            text            = data.get("text", "").strip()
+            model_name      = data.get("model", "vibevoice-1.5B")
+            voice_name      = data.get("voice", "en-Carter_man")
+            cfg_scale       = float(data.get("cfg_scale", 1.5))
+            seed            = int(data.get("seed", 42))
+            inference_steps = int(data.get("inference_steps", 10))
+
+            voice_ref = None
+            if data.get("voice_ref_b64"):
+                voice_ref = base64.b64decode(data["voice_ref_b64"])
+
+            if not text:
+                self._json_response({"error": "No text provided"}, 400)
+                return
+
+            from vibevoice.modular.streamer import AudioStreamer
+            import threading
+
+            streamer = AudioStreamer(batch_size=1, stop_signal=None, timeout=120)
+            gen_error = [None]
+
+            def _run_generate():
+                try:
+                    with _vv_lock:
+                        _load_model(model_name)
+                        device = next(_vv_model.parameters()).device
+                        try:
+                            _vv_model.set_ddpm_inference_steps(num_steps=inference_steps)
+                        except Exception:
+                            pass
+                        torch.manual_seed(seed)
+                        if torch.cuda.is_available():
+                            torch.cuda.manual_seed(seed)
+
+                        if _vv_arch == "streaming":
+                            # Streaming model — use voice .pt and audio_streamer
+                            import copy
+                            voices = _list_voices()
+                            voice = voice_name
+                            if voice not in voices:
+                                voice = next(iter(voices)) if voices else None
+                                if voice is None:
+                                    raise RuntimeError("No voice .pt files found")
+                            voice_path = voices[voice]
+                            all_prefilled = torch.load(voice_path, map_location=device, weights_only=False)
+
+                            if not text.strip().lower().startswith("speaker"):
+                                script_text = f"Speaker 1: {text}"
+                            else:
+                                script_text = text
+
+                            inputs = _vv_proc.process_input_with_cached_prompt(
+                                text=script_text,
+                                cached_prompt=all_prefilled,
+                                padding=True,
+                                return_tensors="pt",
+                                return_attention_mask=True,
+                            )
+                            for k, v in inputs.items():
+                                if torch.is_tensor(v):
+                                    inputs[k] = v.to(device)
+
+                            gen_kwargs = {
+                                "tokenizer":    _vv_proc.tokenizer,
+                                "cfg_scale":    cfg_scale,
+                                "generation_config": {"do_sample": False},
+                                "all_prefilled_outputs": copy.deepcopy(all_prefilled),
+                                "max_new_tokens": None,
+                                "verbose": False,
+                                "audio_streamer": streamer,
+                            }
+                            with torch.no_grad():
+                                _vv_model.generate(**inputs, **gen_kwargs)
+                        else:
+                            # Standard model — use voice reference and audio_streamer
+                            voice_np = None
+                            if voice_ref:
+                                try:
+                                    import soundfile as sf
+                                    buf = io.BytesIO(voice_ref)
+                                    audio, sr = sf.read(buf, dtype="float32")
+                                    if audio.ndim > 1:
+                                        audio = audio.mean(axis=1)
+                                    if sr != 24000:
+                                        from scipy.signal import resample_poly
+                                        from math import gcd
+                                        g = gcd(24000, sr)
+                                        audio = resample_poly(audio, 24000 // g, sr // g).astype(np.float32)
+                                    rms = np.sqrt(np.mean(audio ** 2))
+                                    if rms > 1e-6:
+                                        audio = audio / rms * 0.1
+                                    max_val = np.abs(audio).max()
+                                    if max_val > 1.0:
+                                        audio = audio / (max_val + 1e-6)
+                                    voice_np = audio.astype(np.float32)
+                                except Exception as e:
+                                    log.warning(f"Failed to process voice ref: {e}")
+                            if voice_np is None:
+                                voice_np = _create_synthetic_voice_sample(0)
+
+                            if hasattr(_vv_model, 'generation_config'):
+                                if not hasattr(_vv_model.generation_config, 'bos_token_id') or _vv_model.generation_config.bos_token_id is None:
+                                    _vv_model.generation_config.bos_token_id = 151643
+                            if hasattr(_vv_model, 'config'):
+                                if not hasattr(_vv_model.config, 'bos_token_id') or _vv_model.config.bos_token_id is None:
+                                    _vv_model.config.bos_token_id = 151643
+
+                            inputs = _vv_proc(
+                                [text],
+                                voice_samples=[[voice_np]],
+                                return_tensors="pt",
+                                return_attention_mask=True,
+                            )
+                            for key, value in inputs.items():
+                                if isinstance(value, torch.Tensor):
+                                    inputs[key] = value.to(device)
+
+                            gen_kwargs = {
+                                "tokenizer":    _vv_proc.tokenizer,
+                                "cfg_scale":    cfg_scale,
+                                "generation_config": {"bos_token_id": 151643, "do_sample": False},
+                                "verbose": False,
+                                "audio_streamer": streamer,
+                            }
+                            with torch.no_grad():
+                                _vv_model.generate(**inputs, **gen_kwargs)
+                except Exception as e:
+                    gen_error[0] = e
+                    import traceback
+                    traceback.print_exc()
+                finally:
+                    # Ensure streamer ends so consumer unblocks
+                    try:
+                        streamer.end()
+                    except Exception:
+                        pass
+
+            # Start generation in background thread
+            thread = threading.Thread(target=_run_generate, daemon=True)
+            thread.start()
+
+            # Send chunked streaming response
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("X-Sample-Rate", "24000")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+
+            t0 = time.perf_counter()
+            chunk_count = 0
+
+            # Iterate audio chunks from streamer
+            for chunk in streamer.get_stream(0):
+                pcm_bytes = chunk.float().numpy().tobytes()
+                # Write HTTP chunked encoding: hex length + CRLF + data + CRLF
+                self.wfile.write(f"{len(pcm_bytes):x}\r\n".encode())
+                self.wfile.write(pcm_bytes)
+                self.wfile.write(b"\r\n")
+                self.wfile.flush()
+                chunk_count += 1
+
+            # Terminal chunk
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+
+            thread.join(timeout=10)
+            elapsed = time.perf_counter() - t0
+            log.info(f"Streamed {chunk_count} chunks in {elapsed:.1f}s | model={model_name}")
+
+            if gen_error[0]:
+                log.error(f"Generation error: {gen_error[0]}")
+
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            try:
+                self._json_response({"error": str(e)}, 500)
+            except Exception:
+                pass  # Headers may already be sent
 
     def _handle_unload(self):
         with _vv_lock:

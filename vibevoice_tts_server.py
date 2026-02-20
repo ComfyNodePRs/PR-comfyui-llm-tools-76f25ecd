@@ -372,6 +372,97 @@ async def vibevoice_speak(request):
     )
 
 
+@routes.post("/vibevoice_tts/speak-stream")
+async def vibevoice_speak_stream(request):
+    """Stream audio chunks as they're generated (no RVC support in streaming mode)."""
+
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid JSON"}, status=400)
+
+    text = data.get("text", "").strip()
+    if not text:
+        return web.json_response({"error": "No text provided"}, status=400)
+
+    speak_data = {
+        "text":            text,
+        "model":           data.get("model", "vibevoice-1.5B"),
+        "voice":           data.get("voice", "en-Carter_man"),
+        "cfg_scale":       float(data.get("cfg_scale", 1.5)),
+        "seed":            int(data.get("seed", 42)),
+        "inference_steps": int(data.get("inference_steps", 10)),
+    }
+
+    # Voice reference as base64
+    if data.get("voice_ref_b64"):
+        speak_data["voice_ref_b64"] = data["voice_ref_b64"]
+
+    loop = asyncio.get_event_loop()
+
+    # Open streaming connection to subprocess
+    def _open_stream():
+        _ensure_subprocess()
+        body = json.dumps(speak_data).encode()
+        req = urllib.request.Request(
+            f"{_subprocess_url}/speak-stream",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        return urllib.request.urlopen(req, timeout=300)
+
+    try:
+        resp = await loop.run_in_executor(None, _open_stream)
+    except Exception as e:
+        # Retry once after restart
+        _kill_subprocess()
+        try:
+            resp = await loop.run_in_executor(None, _open_stream)
+        except Exception as e2:
+            return web.json_response({"error": f"VV worker error: {e2}"}, status=500)
+
+    sample_rate = resp.headers.get("X-Sample-Rate", "24000")
+
+    # Create streaming response
+    stream_resp = web.StreamResponse(
+        status=200,
+        headers={
+            "Content-Type": "application/octet-stream",
+            "X-Sample-Rate": sample_rate,
+            "Transfer-Encoding": "chunked",
+            "Cache-Control": "no-cache",
+        },
+    )
+    await stream_resp.prepare(request)
+
+    # Stream chunks from subprocess to client
+    def _read_chunk():
+        """Read one chunk from the subprocess chunked response."""
+        try:
+            data = resp.read(8192)  # Read in reasonable-sized blocks
+            return data
+        except Exception:
+            return b""
+
+    try:
+        while True:
+            chunk = await loop.run_in_executor(None, _read_chunk)
+            if not chunk:
+                break
+            await stream_resp.write(chunk)
+    except Exception as e:
+        log.warning(f"Streaming error: {e}")
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+    await stream_resp.write_eof()
+    return stream_resp
+
+
 @routes.post("/vibevoice_tts/unload")
 async def vibevoice_unload(request):
     """Unload the VibeVoice model to free GPU memory."""

@@ -347,6 +347,10 @@ function createChatWidget(node) {
     // queue drain from a previous turn stops itself.
     let ttsSessionId   = 0;
 
+    // ── Streaming TTS state ───────────────────────────────────────────────
+    let _streamAudioCtx = null;   // shared AudioContext for streaming playback
+    let _streamAbort    = null;   // AbortController for in-flight streaming fetch
+
     // ── DOM ──────────────────────────────────────────────────────────────
     const root = document.createElement("div");
     root.className = "llm-chat-root";
@@ -1011,6 +1015,194 @@ function createChatWidget(node) {
         });
     }
 
+    // ── Streaming TTS (VibeVoice) ────────────────────────────────────────
+
+    /** Check whether the browser supports streaming playback. */
+    function canStreamTTS() {
+        return typeof ReadableStream !== "undefined" &&
+               typeof AudioContext !== "undefined";
+    }
+
+    /**
+     * Whether this sentence should use the streaming path.
+     * Streaming requires VibeVoice engine, no RVC, and browser support.
+     */
+    function shouldStreamTTS() {
+        const { engine, rvcModel } = resolveVoice();
+        return engine === "vibevoice" && !rvcModel && canStreamTTS();
+    }
+
+    /** Get or create a shared AudioContext for streaming playback. */
+    function _getStreamAudioCtx() {
+        if (!_streamAudioCtx || _streamAudioCtx.state === "closed") {
+            _streamAudioCtx = new AudioContext({ sampleRate: 24000 });
+        }
+        // Resume if suspended (autoplay policy)
+        if (_streamAudioCtx.state === "suspended") {
+            _streamAudioCtx.resume();
+        }
+        return _streamAudioCtx;
+    }
+
+    /**
+     * Stream TTS audio for the given text — audio starts playing as chunks
+     * arrive from the server.  Returns a Promise that resolves when all
+     * audio has finished playing, or rejects on error.
+     *
+     * Uses Web Audio API: each PCM chunk → AudioBuffer → AudioBufferSourceNode
+     * scheduled end-to-end for gapless playback.
+     */
+    async function fetchTTSStream(text) {
+        const { vvModel } = resolveVoice();
+        const body = {
+            text:            text.trim(),
+            model:           vvModel,
+            voice:           vvVoiceSelect.value || "en-Carter_man",
+            cfg_scale:       parseFloat(localStorage.getItem(LS_VVCFG) || "1.5"),
+            seed:            parseInt(localStorage.getItem(LS_VVSEED) || "42", 10),
+            inference_steps: parseInt(localStorage.getItem(LS_VVSTEPS) || "10", 10),
+        };
+
+        // Create an AbortController so stopSpeaking() can cancel
+        _streamAbort = new AbortController();
+
+        const resp = await fetch("/vibevoice_tts/speak-stream", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+            signal: _streamAbort.signal,
+        });
+
+        if (!resp.ok) {
+            const err = await resp.json().catch(() => ({ error: "TTS stream failed" }));
+            throw new Error(err.error || `HTTP ${resp.status}`);
+        }
+
+        const sampleRate = parseInt(resp.headers.get("X-Sample-Rate") || "24000", 10);
+        const ctx = _getStreamAudioCtx();
+
+        // If AudioContext sample rate doesn't match, recreate it
+        if (ctx.sampleRate !== sampleRate) {
+            ctx.close();
+            _streamAudioCtx = new AudioContext({ sampleRate });
+            if (_streamAudioCtx.state === "suspended") await _streamAudioCtx.resume();
+        }
+        const audioCtx = _streamAudioCtx;
+
+        const reader = resp.body.getReader();
+
+        // We schedule AudioBufferSourceNodes back-to-back.
+        // scheduledEnd tracks the time (in audioCtx.currentTime) when the
+        // last scheduled buffer finishes, so the next one starts right after.
+        let scheduledEnd = 0;
+        let totalSamples = 0;
+        let leftover = new Uint8Array(0);  // partial float32 bytes from previous chunk
+        const allNodes = [];  // keep refs so we can stop them on abort
+
+        // Minimum samples to schedule at once (avoid scheduling tiny fragments)
+        const MIN_CHUNK_SAMPLES = 512;
+
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+
+                // Combine leftover bytes with new chunk
+                let bytes;
+                if (leftover.length > 0) {
+                    bytes = new Uint8Array(leftover.length + value.length);
+                    bytes.set(leftover);
+                    bytes.set(value, leftover.length);
+                } else {
+                    bytes = value;
+                }
+
+                // float32 = 4 bytes per sample — keep any remainder for next iteration
+                const usable = bytes.length - (bytes.length % 4);
+                leftover = bytes.slice(usable);
+
+                if (usable < 4) continue;
+
+                // Copy into an aligned buffer for Float32Array
+                const aligned = new ArrayBuffer(usable);
+                new Uint8Array(aligned).set(bytes.subarray(0, usable));
+                const float32 = new Float32Array(aligned);
+
+                if (float32.length < MIN_CHUNK_SAMPLES) {
+                    // Too small — save entire bytes (including partial remainder)
+                    // for next iteration to avoid scheduling many tiny buffers
+                    leftover = new Uint8Array(bytes);
+                    continue;
+                }
+
+                totalSamples += float32.length;
+
+                // Create an AudioBuffer and fill it
+                const audioBuf = audioCtx.createBuffer(1, float32.length, sampleRate);
+                audioBuf.getChannelData(0).set(float32);
+
+                // Schedule playback
+                const source = audioCtx.createBufferSource();
+                source.buffer = audioBuf;
+                source.connect(audioCtx.destination);
+                allNodes.push(source);
+
+                const now = audioCtx.currentTime;
+                const startAt = Math.max(scheduledEnd, now);
+                source.start(startAt);
+                scheduledEnd = startAt + audioBuf.duration;
+            }
+
+            // Process any final leftover bytes
+            if (leftover.length >= 4) {
+                const usable = leftover.length - (leftover.length % 4);
+                const aligned = new ArrayBuffer(usable);
+                new Uint8Array(aligned).set(leftover.subarray(0, usable));
+                const float32 = new Float32Array(aligned);
+                if (float32.length > 0) {
+                    totalSamples += float32.length;
+                    const audioBuf = audioCtx.createBuffer(1, float32.length, sampleRate);
+                    audioBuf.getChannelData(0).set(float32);
+                    const source = audioCtx.createBufferSource();
+                    source.buffer = audioBuf;
+                    source.connect(audioCtx.destination);
+                    allNodes.push(source);
+                    const now = audioCtx.currentTime;
+                    const startAt = Math.max(scheduledEnd, now);
+                    source.start(startAt);
+                    scheduledEnd = startAt + audioBuf.duration;
+                }
+            }
+        } catch (e) {
+            // If aborted, stop all scheduled nodes and exit cleanly
+            if (e.name === "AbortError") {
+                allNodes.forEach(n => { try { n.stop(); } catch (_) {} });
+                return;
+            }
+            throw e;
+        } finally {
+            _streamAbort = null;
+        }
+
+        if (totalSamples === 0) return;
+
+        // Wait until all scheduled audio finishes playing
+        const remaining = scheduledEnd - audioCtx.currentTime;
+        if (remaining > 0) {
+            await new Promise((resolve, reject) => {
+                // Use the last node's "ended" event as our signal
+                const lastNode = allNodes[allNodes.length - 1];
+                if (lastNode) {
+                    lastNode.onended = resolve;
+                } else {
+                    resolve();
+                }
+                // Safety timeout in case onended never fires (shouldn't happen)
+                setTimeout(resolve, (remaining + 0.5) * 1000);
+            });
+        }
+    }
+
     // ── TTS stop / error helpers ─────────────────────────────────────────
 
     function stopSpeaking() {
@@ -1023,6 +1215,11 @@ function createChatWidget(node) {
         if (currentAudio) {
             currentAudio.pause();
             currentAudio = null;
+        }
+        // Abort any in-flight streaming fetch
+        if (_streamAbort) {
+            _streamAbort.abort();
+            _streamAbort = null;
         }
         if (currentSpeakBtn) {
             currentSpeakBtn.classList.remove("speaking");
@@ -1054,69 +1251,89 @@ function createChatWidget(node) {
         if (ttsRunning) return;   // already draining
         ttsRunning = true;
 
+        const useStreaming = shouldStreamTTS();
         let prefetchPromise = null;
 
         try {
             while (true) {
-                // If we have a prefetched blob ready, use it; otherwise fetch now
-                let blob;
-                if (prefetchPromise) {
-                    blob = await prefetchPromise;
-                    prefetchPromise = null;
-                } else {
-                    if (sentenceQueue.length === 0) {
-                        // Nothing ready yet — wait for more sentences or end
-                        if (queueDoneRef.done) break;
-                        await new Promise(r => setTimeout(r, 50));
-                        continue;
-                    }
-                    const sentence = sentenceQueue.shift();
-                    try {
-                        blob = await fetchTTSBlob(sentence);
-                    } catch (e) {
-                        console.error("[Kokoro-TTS] fetch error:", e);
-                        showTTSError();
-                        continue;
-                    }
+                if (sentenceQueue.length === 0) {
+                    // Nothing ready yet — wait for more sentences or end
+                    if (queueDoneRef.done) break;
+                    await new Promise(r => setTimeout(r, 50));
+                    continue;
                 }
 
                 // Abort if session changed (new message sent or stopped)
                 if (sessionId !== ttsSessionId) break;
 
-                // Prefetch the next sentence while we prepare to play
-                if (sentenceQueue.length > 0) {
-                    const nextSentence = sentenceQueue.shift();
-                    prefetchPromise = fetchTTSBlob(nextSentence).catch(e => {
-                        console.error("[Kokoro-TTS] prefetch error:", e);
-                        return null;
-                    });
+                if (useStreaming) {
+                    // ── Streaming path: audio plays as chunks arrive ──────
+                    const sentence = sentenceQueue.shift();
+                    if (speakBtn) {
+                        speakBtn.classList.add("speaking");
+                        speakBtn.innerHTML = "\u23F9";
+                        currentSpeakBtn = speakBtn;
+                    }
+                    try {
+                        await fetchTTSStream(sentence);
+                    } catch (e) {
+                        if (e.name === "AbortError") break;
+                        console.error("[VibeVoice-TTS] stream error:", e);
+                        showTTSError();
+                    }
+                } else {
+                    // ── Non-streaming path: fetch full blob, then play ────
+                    let blob;
+                    if (prefetchPromise) {
+                        blob = await prefetchPromise;
+                        prefetchPromise = null;
+                    } else {
+                        const sentence = sentenceQueue.shift();
+                        try {
+                            blob = await fetchTTSBlob(sentence);
+                        } catch (e) {
+                            console.error("[TTS] fetch error:", e);
+                            showTTSError();
+                            continue;
+                        }
+                    }
+
+                    if (sessionId !== ttsSessionId) break;
+
+                    // Prefetch the next sentence while we prepare to play
+                    if (sentenceQueue.length > 0) {
+                        const nextSentence = sentenceQueue.shift();
+                        prefetchPromise = fetchTTSBlob(nextSentence).catch(e => {
+                            console.error("[TTS] prefetch error:", e);
+                            return null;
+                        });
+                    }
+
+                    // Play current blob
+                    if (speakBtn) {
+                        speakBtn.classList.add("speaking");
+                        speakBtn.innerHTML = "\u23F9";
+                        currentSpeakBtn = speakBtn;
+                    }
+                    try {
+                        await playBlob(blob);
+                    } catch (e) {
+                        console.error("[TTS] play error:", e);
+                        showTTSError();
+                    }
+
+                    if (sessionId !== ttsSessionId) break;
+
+                    // If prefetch returned null (error), skip it
+                    if (prefetchPromise !== null) {
+                        const prefetched = await prefetchPromise;
+                        prefetchPromise = null;
+                        if (prefetched === null) continue;
+                        prefetchPromise = Promise.resolve(prefetched);
+                    }
                 }
 
-                // Play current blob
-                if (speakBtn) {
-                    speakBtn.classList.add("speaking");
-                    speakBtn.innerHTML = "\u23F9";
-                    currentSpeakBtn = speakBtn;
-                }
-                try {
-                    await playBlob(blob);
-                } catch (e) {
-                    console.error("[Kokoro-TTS] play error:", e);
-                    showTTSError();
-                }
-
-                if (sessionId !== ttsSessionId) break;
-
-                // If prefetch returned null (error), skip it
-                if (prefetchPromise !== null) {
-                    const prefetched = await prefetchPromise;
-                    prefetchPromise = null;
-                    if (prefetched === null) continue;
-                    // Put the blob back as a resolved promise for next iteration
-                    prefetchPromise = Promise.resolve(prefetched);
-                }
-
-                // Check for more work (don't exit if there's a prefetched blob waiting)
+                // Check for more work
                 if (sentenceQueue.length === 0 && !prefetchPromise && queueDoneRef.done) break;
             }
         } finally {
@@ -1169,11 +1386,16 @@ function createChatWidget(node) {
         currentSpeakBtn = btn;
 
         try {
-            const blob = await fetchTTSBlob(text);
-            if (currentSpeakBtn !== btn) return; // cancelled while fetching
-            await playBlob(blob);
+            if (shouldStreamTTS()) {
+                await fetchTTSStream(text);
+            } else {
+                const blob = await fetchTTSBlob(text);
+                if (currentSpeakBtn !== btn) return; // cancelled while fetching
+                await playBlob(blob);
+            }
         } catch (err) {
-            console.error("[Kokoro-TTS]", err);
+            if (err.name === "AbortError") return;
+            console.error("[TTS]", err);
             showTTSError();
         } finally {
             if (currentSpeakBtn === btn) {
