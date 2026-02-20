@@ -49,12 +49,14 @@ VIBEVOICE_MODELS = {
         "description": "Microsoft VibeVoice Realtime 0.5B — single speaker, ~200ms latency",
         "size":        "2.0GB",
         "speakers":    1,
+        "arch":        "streaming",   # uses VibeVoiceStreaming* classes
     },
     "vibevoice-1.5B": {
         "repo":        "microsoft/VibeVoice-1.5B",
         "description": "Microsoft VibeVoice 1.5B — multi-speaker voice cloning",
         "size":        "5.4GB",
         "speakers":    4,
+        "arch":        "standard",    # uses VibeVoice* classes
     },
 }
 
@@ -181,9 +183,6 @@ def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
 
     _apply_transformers_patches()
 
-    from vibevoice.modular.modeling_vibevoice_inference import (
-        VibeVoiceForConditionalGenerationInference,
-    )
     from vibevoice.processor.vibevoice_processor import VibeVoiceProcessor
 
     import torch
@@ -193,6 +192,19 @@ def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
     model_path = _resolve_model_path(model_name)
     log.info(f"Loading VibeVoice model: {model_name} from {model_path}")
     t0 = time.perf_counter()
+
+    # Determine architecture: streaming (Realtime-0.5B) vs standard (1.5B, 7B)
+    model_info = VIBEVOICE_MODELS.get(model_name, {})
+    arch = model_info.get("arch", "streaming")   # default to streaming for realtime
+
+    if arch == "streaming":
+        from vibevoice.modular.modeling_vibevoice_streaming_inference import (
+            VibeVoiceStreamingForConditionalGenerationInference as ModelClass,
+        )
+    else:
+        from vibevoice.modular.modeling_vibevoice_inference import (
+            VibeVoiceForConditionalGenerationInference as ModelClass,
+        )
 
     dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() \
             else torch.float16 if torch.cuda.is_available() \
@@ -213,10 +225,9 @@ def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
     # The model is then constructed with real tensors on CPU, and we move
     # it to CUDA afterwards.  This uses ~2 GB more RAM during init but
     # avoids patching every vibevoice source file.
-    from contextlib import contextmanager
     from transformers.modeling_utils import local_torch_dtype
 
-    _orig_get_init_context = VibeVoiceForConditionalGenerationInference.get_init_context
+    _orig_get_init_context = ModelClass.get_init_context
 
     @classmethod
     def _no_meta_init_context(cls, _dtype, is_quantized, _is_ds_init_called):
@@ -224,7 +235,7 @@ def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
         contexts = [local_torch_dtype(_dtype, cls.__name__)]
         return contexts
 
-    VibeVoiceForConditionalGenerationInference.get_init_context = _no_meta_init_context
+    ModelClass.get_init_context = _no_meta_init_context
 
     model_kwargs = {
         "trust_remote_code": True,
@@ -232,12 +243,12 @@ def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
     }
 
     try:
-        _vv_model = VibeVoiceForConditionalGenerationInference.from_pretrained(
+        _vv_model = ModelClass.from_pretrained(
             model_path, **model_kwargs
         )
     finally:
         # Restore original so other models are unaffected
-        VibeVoiceForConditionalGenerationInference.get_init_context = _orig_get_init_context
+        ModelClass.get_init_context = _orig_get_init_context
 
     if torch.cuda.is_available():
         _vv_model = _vv_model.cuda()
@@ -329,9 +340,16 @@ def generate_speech(text: str,
             except Exception as e:
                 log.warning(f"Failed to process voice reference: {e}")
 
-        # Prepare inputs
+        # Prepare inputs — VibeVoice processor expects script format:
+        #   "Speaker 0: Hello world"
+        # Wrap plain text with speaker prefix if not already formatted.
+        if not text.strip().lower().startswith("speaker"):
+            script_text = f"Speaker 0: {text}"
+        else:
+            script_text = text
+
         inputs = _vv_proc(
-            [text],
+            [script_text],
             voice_samples=[[voice_np]] if voice_np is not None else [None],
             return_tensors="pt",
             return_attention_mask=True,
