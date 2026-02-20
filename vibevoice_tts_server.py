@@ -383,6 +383,80 @@ def generate_speech(text: str,
             return _generate_standard(text, voice_ref, cfg_scale, device)
 
 
+def _migrate_dynamic_cache(obj):
+    """
+    Recursively migrate old-format DynamicCache objects to transformers 5.0 format.
+
+    Old DynamicCache (transformers <5.0) stored:
+      - self.key_cache: list[torch.Tensor]  (one per layer)
+      - self.value_cache: list[torch.Tensor]  (one per layer)
+
+    New DynamicCache (transformers ≥5.0) stores:
+      - self.layers: list[DynamicLayer]  (each layer has .keys and .values)
+
+    The .pt voice files were saved with the old format, so torch.load()
+    deserializes them into DynamicCache instances that have key_cache/value_cache
+    attributes but are missing .layers. We convert in-place.
+    """
+    from transformers.cache_utils import DynamicCache
+
+    if isinstance(obj, DynamicCache):
+        # Already has layers → new format, nothing to do
+        if hasattr(obj, 'layers') and obj.layers is not None and len(getattr(obj, 'layers', [])) > 0:
+            return obj
+        # Old format → convert
+        key_cache = getattr(obj, 'key_cache', None)
+        value_cache = getattr(obj, 'value_cache', None)
+        if key_cache is not None and value_cache is not None and len(key_cache) > 0:
+            from transformers.cache_utils import DynamicLayer
+            layers = []
+            for k, v in zip(key_cache, value_cache):
+                layer = DynamicLayer()
+                layer.keys = k
+                layer.values = v
+                layer.is_initialized = True
+                layers.append(layer)
+            obj.layers = layers
+            obj.layer_class_to_replicate = None
+            obj.offloading = False
+            # Clean up old attributes
+            if hasattr(obj, 'key_cache'):
+                del obj.key_cache
+            if hasattr(obj, 'value_cache'):
+                del obj.value_cache
+            log.info(f"  Migrated DynamicCache: {len(layers)} layers")
+        elif not hasattr(obj, 'layers'):
+            # Empty cache — just initialize with the new structure
+            obj.layers = []
+            obj.layer_class_to_replicate = DynamicLayer
+            obj.offloading = False
+        return obj
+
+    # Recurse into dicts
+    if isinstance(obj, dict):
+        for k in obj:
+            obj[k] = _migrate_dynamic_cache(obj[k])
+        return obj
+
+    # Recurse into lists/tuples
+    if isinstance(obj, (list, tuple)):
+        converted = [_migrate_dynamic_cache(item) for item in obj]
+        return type(obj)(converted) if isinstance(obj, tuple) else converted
+
+    # Recurse into dataclass-like objects (ModelOutput, etc.) that have __dict__
+    if hasattr(obj, '__dict__') and not isinstance(obj, type):
+        for attr_name, attr_val in list(obj.__dict__.items()):
+            if attr_name.startswith('_'):
+                continue
+            try:
+                setattr(obj, attr_name, _migrate_dynamic_cache(attr_val))
+            except Exception:
+                pass
+        return obj
+
+    return obj
+
+
 def _generate_streaming(text: str, voice: str, cfg_scale: float, device) -> tuple[bytes, int]:
     """Generate speech using the streaming Realtime-0.5B model."""
     import torch
@@ -399,6 +473,9 @@ def _generate_streaming(text: str, voice: str, cfg_scale: float, device) -> tupl
     voice_path = voices[voice]
     log.info(f"Using voice: {voice} from {voice_path}")
     all_prefilled_outputs = torch.load(voice_path, map_location=device, weights_only=False)
+
+    # Migrate old-format DynamicCache objects (from transformers <5.0) to new format
+    all_prefilled_outputs = _migrate_dynamic_cache(all_prefilled_outputs)
 
     # Prepare text — streaming processor expects plain text (one line per speaker)
     # Wrap with Speaker 0: prefix for single-speaker usage
