@@ -78,9 +78,47 @@ def install_vibevoice():
         print("[install]     pip install av aiortc pyee dnspython ifaddr pylibsrtp pyopenssl")
 
 
+def install_vv_deps():
+    """Install isolated transformers 4.51.3 + friends into vv_deps/ for subprocess."""
+    import os
+    deps_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vv_deps")
+    marker = os.path.join(deps_dir, ".installed")
+    if os.path.exists(marker):
+        print("[install] vv_deps already installed — skipping.")
+        return
+
+    print("\n[install] === VibeVoice Subprocess Dependencies (vv_deps/) ===")
+    os.makedirs(deps_dir, exist_ok=True)
+
+    # VibeVoice requires transformers 4.51.3, but ComfyUI ships transformers 5.x.
+    # We install the old versions into an isolated directory so the subprocess can
+    # use them without conflicting with the main process.
+    packages = [
+        "transformers==4.51.3",
+        "accelerate==1.6.0",
+        "tokenizers==0.21.0",       # transformers 4.51.3 requires tokenizers<0.22
+        "huggingface-hub==0.30.2",  # transformers 4.51.3 requires huggingface-hub<1.0
+    ]
+
+    ok = True
+    for pkg in packages:
+        print(f"[install]   Installing {pkg} into vv_deps/...")
+        if not _pip("install", "--target", deps_dir, pkg, "--no-deps", ignore_errors=True):
+            ok = False
+
+    if ok:
+        with open(marker, "w") as f:
+            f.write(" ".join(packages))
+        print("[install] vv_deps installed successfully.")
+    else:
+        print("[install] WARNING: Some vv_deps packages failed to install.")
+        print("[install]   VibeVoice TTS subprocess may not work correctly.")
+
+
 def main():
     print("[install] comfyui-llm-tools — running install script")
     install_vibevoice()
+    install_vv_deps()
     print("[install] Done.")
 
 

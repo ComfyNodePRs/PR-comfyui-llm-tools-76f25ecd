@@ -36,30 +36,71 @@ garbled audio despite extensive debugging and is kept as an experimental option.
 
 ### Key Files
 
-- **`vibevoice_tts_server.py`** — HTTP API server, model loading/unloading, inference
+- **`vibevoice_tts_server.py`** — Subprocess manager + HTTP proxy (routes requests to worker)
+- **`vibevoice_subprocess.py`** — Standalone HTTP worker that loads VibeVoice with transformers 4.51.3
+- **`vv_deps/`** — Isolated dependency directory (transformers 4.51.3, accelerate 1.6.0, etc.)
 - **`web/js/llm_chat_widget.js`** — Chat widget with VibeVoice engine selector and VV settings modal
 - **`__init__.py`** — Registers VibeVoice routes (probes `import vibevoice` first)
 
-### Model Loading Pattern (TTS-Audio-Suite Pattern)
+### Subprocess Isolation Architecture
 
-The model is loaded using `device_map="cuda"` which tells transformers to:
-1. Create all tensors on the **meta device** (no memory allocated) during `__init__`
-2. Load checkpoint weights **directly to GPU** from disk (fast, avoids CPU round-trip)
+VibeVoice requires **transformers 4.51.3**, but ComfyUI ships **transformers 5.0.0**.
+Despite 22+ compatibility patches to site-packages and runtime monkey-patching, the model
+produces garbled audio with transformers 5.x due to fundamental changes in weight loading
+(hundreds of "not sharded" warnings, missing `lm_head.weight`).
 
-This is critical for fast loading (~5-10s on NVMe SSD vs 60+ seconds without it).
+**Solution:** Run VibeVoice in a subprocess with its own isolated dependencies.
+
+```
+ComfyUI Main Process (transformers 5.0.0)
+    │
+    │  POST /vibevoice_tts/speak  (from JS widget, unchanged)
+    ▼
+vibevoice_tts_server.py  ──HTTP proxy──►  vibevoice_subprocess.py
+    (aiohttp routes)                       (stdlib http.server)
+    │                                       │
+    │  RVC post-processing                  │  VibeVoice inference
+    │  (stays in main process)              │  (transformers 4.51.3)
+    │                                       │
+    ▼                                       ▼
+  WAV bytes back to JS widget            WAV bytes back to proxy
+```
+
+**Key design decisions:**
+- **Frontend sees the same endpoints** — zero changes needed in `llm_chat_widget.js`
+- **`vv_deps/` directory**: Contains transformers 4.51.3, accelerate 1.6.0, tokenizers 0.21.0,
+  huggingface-hub 0.30.2 installed via `pip install --target=vv_deps --no-deps`
+- **`sys.path.insert(0, deps_dir)`** in subprocess before ANY imports makes old transformers
+  take priority over the system-wide transformers 5.0.0
+- **No patches needed**: The subprocess uses native transformers 4.51.3, so all the
+  meta-tensor fixes, DynamicCache patches, and signature adapters are unnecessary
+- **Subprocess lifecycle**: Persistent process, launched lazily on first request, auto-restarts
+  on crash, port announced via stdout `VIBEVOICE_PORT=<port>`
+- **RVC stays in main process**: RVC has its own dependency chain that works with transformers 5.x
+- **ComfyUI's embedded Python lacks `venv` module**, so `pip install --target` is used instead
+
+**Why not just patches?** The transformers 5.0.0 weight loading machinery fundamentally
+changed how sharded models are loaded. VibeVoice's checkpoint format is incompatible —
+`lm_head.weight` goes missing and hundreds of layers report "not sharded". No amount of
+monkey-patching can fix this because the issue is deep in `from_pretrained()`.
+
+### Model Loading Pattern
+
+In the subprocess, the model is loaded with native transformers 4.51.3 — no patches needed:
 
 ```python
 model_kwargs = {
     "trust_remote_code": True,
-    dtype_kwarg: dtype,       # "dtype" or "torch_dtype" depending on transformers version
+    "torch_dtype": dtype,
     "cache_dir": cache_dir,
     "device_map": target_device,  # "cuda" or "cpu"
 }
 model = ModelClass.from_pretrained(model_path, **model_kwargs)
 ```
 
-The `dtype` keyword name is detected via `inspect.signature()` since version-based checks
-are unreliable across transformers releases.
+With transformers 4.51.3, `torch_dtype` is always the correct keyword (no need for
+`inspect.signature()` detection). `device_map="cuda"` uses the fast meta-tensor loading
+path (~5-10s on NVMe SSD).
 
 ### HuggingFace Cache & Offline Loading
 
@@ -109,7 +150,11 @@ WAV encoding uses `soundfile.write()` with `subtype="FLOAT"` to match the offici
 
 ---
 
-## VibeVoice Site-Packages Patches (transformers 5.x Compatibility)
+## VibeVoice Site-Packages Patches (HISTORICAL — No Longer Needed)
+
+> **NOTE:** With the subprocess isolation architecture, these patches are **no longer needed**.
+> The subprocess runs with transformers 4.51.3 from `vv_deps/`, so all these compatibility
+> issues are avoided entirely. This section is preserved for historical reference only.
 
 VibeVoice's pip package was written for transformers ~4.46. Running it on transformers 5.x
 requires several patches to the installed site-packages files. These are the patches that
@@ -536,23 +581,32 @@ detection in `modeling_vibevoice_inference.py` as a belt-and-suspenders approach
 
 ## File-by-File Notes
 
-### `vibevoice_tts_server.py`
-- **Model registry** maps friendly names ("vibevoice-1.5B") to HF repo IDs and architecture
-- **`_load_model()`** handles model + processor loading with cache detection, offline mode,
-  device_map, and dtype detection. Protected by `_vv_lock` threading lock.
-- **`_generate_standard()`** — 1.5B/7B model inference. Always provides voice samples.
-  Sets `bos_token_id=151643`, `do_sample=False`, validates NaN/Inf in inputs.
+### `vibevoice_tts_server.py` (Subprocess Proxy)
+- **No model loading/inference code** — all of that moved to `vibevoice_subprocess.py`
+- **`_ensure_deps_installed()`** — Checks `vv_deps/.installed` marker, runs pip if missing
+- **`_start_subprocess()`** — Spawns worker, reads port from stdout (`VIBEVOICE_PORT=<port>`)
+- **`_ensure_subprocess()`** — Checks if alive (`poll()`), restarts if dead. Thread-safe.
+- **`_kill_subprocess()`** — Terminate with 5s timeout, then kill
+- **`_proxy_json_post()`** — Forward POST to subprocess via urllib. Retry once on failure.
+- **`_proxy_get()`** — Forward GET to subprocess via urllib
+- **Route handlers** (`vibevoice_speak`, `vibevoice_unload`, `vibevoice_voices`) — same
+  signatures as before, now proxy to subprocess. Voice reference forwarded as base64.
+- **RVC post-processing** stays in main process (works with transformers 5.x)
+- **`atexit.register(_kill_subprocess)`** — Clean shutdown on ComfyUI exit
+
+### `vibevoice_subprocess.py` (Standalone Worker)
+- **Standalone HTTP server** using stdlib `http.server` (zero extra deps in subprocess)
+- **`sys.path.insert(0, deps_dir)`** before any imports — transformers 4.51.3 from vv_deps
+- **Version assertion**: Exits if transformers version doesn't start with "4."
+- **Model registry** maps friendly names to HF repo IDs and architecture classes
+- **`_load_model()`** — Same logic as before but NO patches needed (native transformers 4.51.3)
+- **`_generate_standard()`** — 1.5B model inference. Always provides voice samples.
+  Sets `bos_token_id=151643`, `do_sample=False`.
 - **`_generate_streaming()`** — 0.5B model inference. Uses pre-computed `.pt` voice prompts.
-  Migrates DynamicCache format for transformers 5.x compatibility.
 - **`_write_wav_bytes()`** — Uses soundfile float32 WAV. Falls back to manual int16 PCM.
 - **`_create_synthetic_voice_sample()`** — Sine wave + formant voice sample fallback.
-- **`_migrate_dynamic_cache()`** — Converts old DynamicCache (key_cache/value_cache lists)
-  to new format (layers list of DynamicLayer objects).
-- **`_apply_transformers_patches()`** — Runtime monkey-patches applied before model loading:
-  1. `VibeVoiceConfig.num_hidden_layers` — adds missing attribute from `decoder_config`
-  2. `DynamicCache .key_cache/.value_cache` — adds compatibility properties so VibeVoice's
-     old-style cache access works transparently with transformers 5.x's `.layers` format.
-     Based on TTS-Audio-Suite's `patch_dynamic_cache_key_value_cache()` approach.
+- **Endpoints**: `GET /health`, `POST /speak`, `POST /unload`, `GET /voices`
+- **Port 0 binding** — OS picks free ephemeral port, announced via stdout
 
 ### `rvc/pipeline.py`
 - **`convert_wav()`** is the main public API. Takes raw WAV bytes, returns WAV bytes.
@@ -619,11 +673,19 @@ detection in `modeling_vibevoice_inference.py` as a belt-and-suspenders approach
 ## Development Tips
 
 ### Testing VibeVoice Changes
-After modifying `vibevoice_tts_server.py`, restart ComfyUI. The model is cached in memory
-via global `_vv_model`. To force a reload, either restart or call `/vibevoice_tts/unload`.
+After modifying `vibevoice_subprocess.py`, restart ComfyUI (or call `/vibevoice_tts/unload`
+which kills the subprocess — it auto-restarts on next request). The subprocess holds the
+model in memory.
 
-After modifying site-packages patches, you MUST restart Python entirely (not just reload
-modules) because Python caches imported modules.
+After modifying `vibevoice_tts_server.py` (the proxy), restart ComfyUI.
+
+You can test the subprocess standalone:
+```bash
+python vibevoice_subprocess.py --deps-dir vv_deps --cache-dir <path_to_models>
+# Then in another terminal:
+curl -X POST http://127.0.0.1:<port>/speak -H "Content-Type: application/json" \
+  -d '{"text":"Hello world","model":"vibevoice-1.5B"}' --output test.wav
+```
 
 ### Testing RVC Changes
 After modifying any `rvc/` code, you must restart ComfyUI. The models are cached in memory.
@@ -642,7 +704,7 @@ and their expected vs actual shapes. This saved hours during development.
 4. **Don't use naive cumsum for SineGen phase** — use fmod-based accumulation
 5. **Always return tuples from flow layers** — ResidualCouplingBlock expects them
 6. **Cast tensors to model dtype before inference** when `is_half=True`
-7. **Don't reinstall vibevoice without re-applying patches** — see patch list above
+7. **Don't reinstall vibevoice without re-applying patches** — see patch list above (only if NOT using subprocess isolation)
 8. **Don't pass `voice_samples=None` to VibeVoice 1.5B** — it crashes
 9. **Don't use `torch.cat` on `speech_outputs`** — use index `[0]` directly
 10. **Don't use version-based checks for transformers API** — use `inspect.signature()`
@@ -677,7 +739,7 @@ and their expected vs actual shapes. This saved hours during development.
 |---------|------------------|----------------|
 | LLM Chat | `llama-cpp-python` | None (GGUF models manual) |
 | Kokoro TTS | `kokoro-onnx`, `onnxruntime` | Kokoro model + voices (~310MB) |
-| VibeVoice TTS | `vibevoice`, `diffusers`, `soundfile` | VibeVoice model (~5.4GB), Qwen2.5 tokenizer (~100MB) |
+| VibeVoice TTS | `vibevoice`, `diffusers`, `soundfile` + `vv_deps/` (auto-installed) | VibeVoice model (~5.4GB), Qwen2.5 tokenizer (~100MB) |
 | RVC | `faiss-cpu`, `transformers`, `safetensors`, `soundfile`, `requests` | content-vec (~400MB), rmvpe.pt (~180MB) |
 | RVC (optional F0) | `praat-parselmouth`, `pyworld`, `torchfcpe` | None |
 | Core (always present) | `torch`, `numpy`, `scipy`, `aiohttp` | N/A (from ComfyUI) |

@@ -41,7 +41,7 @@ A ComfyUI custom node pack providing **local LLM chat**, **text-to-speech** (Kok
    ```
    The VibeVoice model (~5.4 GB for 1.5B) auto-downloads from HuggingFace on first use and is cached in `ComfyUI/models/TTS/VibeVoice/`. A Qwen2.5 tokenizer (~100 MB) is also downloaded alongside.
 
-   > **Important:** VibeVoice requires **transformers >= 4.51** and has been tested with transformers 5.x. Several site-packages patches are applied automatically at runtime (see [AINotes.md](AINotes.md) for details).
+   > **Note:** VibeVoice runs in a **subprocess with isolated dependencies** (transformers 4.51.3) to avoid conflicts with ComfyUI's transformers 5.x. The `vv_deps/` directory is created automatically on first use (or by running `install.py`). See [AINotes.md](AINotes.md) for architecture details.
 
 5. **(Optional)** Install RVC voice conversion:
    ```bash
@@ -112,23 +112,26 @@ The extension adds several HTTP routes to ComfyUI's server:
 
 ```
 comfyui-llm-tools/
-  __init__.py              # Node registration & web route setup
-  llm_gguf_node.py         # Single-shot LLM node
-  llm_chat_node.py         # Multi-turn chat nodes
-  llm_chat_server.py       # SSE streaming chat API
-  llm_utils.py             # GGUF parsing & VRAM estimation
-  kokoro_tts_node.py       # Kokoro TTS ComfyUI node
-  kokoro_tts_server.py     # TTS + RVC HTTP API
-  vibevoice_tts_server.py  # VibeVoice TTS HTTP API
-  rvc_server.py            # RVC model scanning & conversion API
+  __init__.py                # Node registration & web route setup
+  llm_gguf_node.py           # Single-shot LLM node
+  llm_chat_node.py           # Multi-turn chat nodes
+  llm_chat_server.py         # SSE streaming chat API
+  llm_utils.py               # GGUF parsing & VRAM estimation
+  kokoro_tts_node.py         # Kokoro TTS ComfyUI node
+  kokoro_tts_server.py       # TTS + RVC HTTP API
+  vibevoice_tts_server.py    # VibeVoice subprocess manager + HTTP proxy
+  vibevoice_subprocess.py    # VibeVoice worker (runs with transformers 4.51.3)
+  rvc_server.py              # RVC model scanning & conversion API
+  install.py                 # Auto-install script (vibevoice + vv_deps)
+  vv_deps/                   # Isolated deps for subprocess (auto-created)
   web/js/
-    llm_chat_widget.js     # Interactive chat UI widget
-  rvc/                     # Vendored RVC inference (no fairseq/librosa)
-    config.py              # Device & precision detection
-    pipeline.py            # Main voice conversion pipeline
-    pitch_extraction.py    # F0 pitch extraction (RMVPE, PM, etc.)
-    infer_pack/            # VITS synthesizer, attention, WaveNet, etc.
-    lib/rmvpe.py           # RMVPE pitch model (DeepUnet + BiGRU)
+    llm_chat_widget.js       # Interactive chat UI widget
+  rvc/                       # Vendored RVC inference (no fairseq/librosa)
+    config.py                # Device & precision detection
+    pipeline.py              # Main voice conversion pipeline
+    pitch_extraction.py      # F0 pitch extraction (RMVPE, PM, etc.)
+    infer_pack/              # VITS synthesizer, attention, WaveNet, etc.
+    lib/rmvpe.py             # RMVPE pitch model (DeepUnet + BiGRU)
 ```
 
 ## Requirements

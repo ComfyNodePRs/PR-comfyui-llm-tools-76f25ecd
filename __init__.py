@@ -36,13 +36,14 @@ except Exception as e:
     import traceback
     traceback.print_exc()
 
-# ── Optional: VibeVoice TTS (auto-installed by install.py via ComfyUI Manager) ─
+# ── Optional: VibeVoice TTS (subprocess isolation — model loads in separate process) ─
 # Manual install: pip install git+https://github.com/FushionHub/VibeVoice.git --no-deps
-# The server registers routes lazily — the model is only loaded on first /speak request.
+# VibeVoice requires transformers 4.51.3 which conflicts with ComfyUI's transformers 5.x.
+# We run it in a subprocess with isolated deps (vv_deps/) — see vibevoice_subprocess.py.
 try:
     import vibevoice  # noqa: F401  (probe availability)
     from . import vibevoice_tts_server  # noqa: F401
-    print("[LLM-Tools] VibeVoice TTS enabled")
+    print("[LLM-Tools] VibeVoice TTS enabled (subprocess isolation)")
 except ImportError:
     print("[LLM-Tools] VibeVoice TTS not available — run install.py or:")
     print("[LLM-Tools]   pip install git+https://github.com/FushionHub/VibeVoice.git --no-deps")
