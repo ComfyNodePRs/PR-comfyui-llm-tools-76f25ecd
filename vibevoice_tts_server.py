@@ -39,6 +39,12 @@ _vv_lock   = threading.Lock()
 _vv_model  = None
 _vv_proc   = None
 _vv_name   = None   # currently loaded model name
+_vv_arch   = None   # "streaming" or "standard"
+
+# ── Voice cache directory (for streaming model .pt files) ──────────────────────
+_VOICE_DIR = Path(__file__).parent / "voices" / "streaming_model"
+# Fallback: also check in the installed vibevoice package
+_VOICE_DIR_PKG = Path(__file__).resolve().parents[0]  # this file's dir
 
 # ── Model registry ─────────────────────────────────────────────────────────────
 # Minimal subset matching microsoft/VibeVoice-Realtime-0.5B and the two main
@@ -61,6 +67,35 @@ VIBEVOICE_MODELS = {
 }
 
 _MODELS_DIR_NAMES = ["TTS/vibevoice", "TTS/VibeVoice", "vibevoice", "VibeVoice"]
+
+
+def _find_voice_dirs() -> list[Path]:
+    """Return directories that may contain voice .pt files."""
+    dirs = []
+    # 1. Alongside this file
+    d1 = Path(__file__).parent / "voices" / "streaming_model"
+    if d1.is_dir():
+        dirs.append(d1)
+    # 2. Inside installed vibevoice package
+    try:
+        import vibevoice
+        pkg_dir = Path(vibevoice.__file__).resolve().parent / "voices" / "streaming_model"
+        if pkg_dir.is_dir() and pkg_dir not in dirs:
+            dirs.append(pkg_dir)
+    except Exception:
+        pass
+    return dirs
+
+
+def _list_voices() -> dict[str, Path]:
+    """Return {voice_name: path} for available .pt voice files."""
+    voices = {}
+    for d in _find_voice_dirs():
+        for pt in sorted(d.glob("*.pt")):
+            name = pt.stem  # e.g. "en-Carter_man"
+            if name not in voices:
+                voices[name] = pt
+    return voices
 
 
 def _find_local_model(model_name: str) -> str | None:
@@ -172,7 +207,7 @@ def _apply_transformers_patches():
 
 def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
     """Load VibeVoice model and processor. Must be called inside _vv_lock."""
-    global _vv_model, _vv_proc, _vv_name
+    global _vv_model, _vv_proc, _vv_name, _vv_arch
 
     if _vv_model is not None and _vv_name == model_name:
         return  # already loaded
@@ -254,18 +289,30 @@ def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
         _vv_model = _vv_model.cuda()
     _vv_model.eval()
 
-    # Load processor — try from model path first, fall back to from_pretrained
-    try:
-        _vv_proc = VibeVoiceProcessor.from_pretrained(model_path, trust_remote_code=True)
-    except Exception:
-        _vv_proc = VibeVoiceProcessor.from_pretrained(
-            VIBEVOICE_MODELS.get(model_name, {}).get("repo", model_path),
-            trust_remote_code=True,
-        )
+    # Load processor — streaming uses VibeVoiceStreamingProcessor
+    if arch == "streaming":
+        from vibevoice.processor.vibevoice_streaming_processor import VibeVoiceStreamingProcessor
+        try:
+            _vv_proc = VibeVoiceStreamingProcessor.from_pretrained(model_path, trust_remote_code=True)
+        except Exception:
+            _vv_proc = VibeVoiceStreamingProcessor.from_pretrained(
+                VIBEVOICE_MODELS.get(model_name, {}).get("repo", model_path),
+                trust_remote_code=True,
+            )
+    else:
+        from vibevoice.processor.vibevoice_processor import VibeVoiceProcessor
+        try:
+            _vv_proc = VibeVoiceProcessor.from_pretrained(model_path, trust_remote_code=True)
+        except Exception:
+            _vv_proc = VibeVoiceProcessor.from_pretrained(
+                VIBEVOICE_MODELS.get(model_name, {}).get("repo", model_path),
+                trust_remote_code=True,
+            )
 
     _vv_name = model_name
+    _vv_arch = arch
     elapsed = time.perf_counter() - t0
-    log.info(f"VibeVoice loaded in {elapsed:.1f}s")
+    log.info(f"VibeVoice loaded in {elapsed:.1f}s (arch={arch})")
 
 
 def _unload_model():
@@ -299,6 +346,7 @@ def unload_vibevoice():
 
 def generate_speech(text: str,
                     model_name: str = "vibevoice-realtime-0.5B",
+                    voice: str = "en-Carter_man",
                     voice_ref: bytes | None = None,
                     cfg_scale: float = 1.3,
                     seed: int = 42,
@@ -308,55 +356,17 @@ def generate_speech(text: str,
 
     Returns (wav_bytes, sample_rate).
 
+    voice: name of a .pt voice file for the streaming model (e.g. "en-Carter_man").
     voice_ref: raw WAV bytes of a reference speaker audio for voice cloning
                (only meaningful on 1.5B / 7B models; ignored for 0.5B realtime).
     """
     import torch
     import numpy as np
+    import copy
 
     with _vv_lock:
         _load_model(model_name)
-
-        # Prepare voice reference (may be None for zero-shot / single-speaker)
-        voice_np = None
-        if voice_ref:
-            try:
-                import soundfile as sf
-                buf = io.BytesIO(voice_ref)
-                audio, sr = sf.read(buf, dtype="float32")
-                if audio.ndim > 1:
-                    audio = audio.mean(axis=1)
-                # Resample to 24kHz if needed
-                if sr != 24000:
-                    from scipy.signal import resample_poly
-                    from math import gcd
-                    g = gcd(24000, sr)
-                    audio = resample_poly(audio, 24000 // g, sr // g).astype(np.float32)
-                # Normalize to -25 dBFS
-                rms = np.sqrt(np.mean(audio ** 2))
-                if rms > 1e-6:
-                    audio = audio * (10 ** (-25 / 20) / rms)
-                voice_np = audio
-            except Exception as e:
-                log.warning(f"Failed to process voice reference: {e}")
-
-        # Prepare inputs — VibeVoice processor expects script format:
-        #   "Speaker 0: Hello world"
-        # Wrap plain text with speaker prefix if not already formatted.
-        if not text.strip().lower().startswith("speaker"):
-            script_text = f"Speaker 0: {text}"
-        else:
-            script_text = text
-
-        inputs = _vv_proc(
-            [script_text],
-            voice_samples=[[voice_np]] if voice_np is not None else [None],
-            return_tensors="pt",
-            return_attention_mask=True,
-        )
-
         device = next(_vv_model.parameters()).device
-        inputs = {k: v.to(device) if hasattr(v, "to") else v for k, v in inputs.items()}
 
         # Set diffusion steps
         try:
@@ -366,24 +376,128 @@ def generate_speech(text: str,
 
         torch.manual_seed(seed)
 
-        generation_kwargs = {
-            "tokenizer":    _vv_proc.tokenizer,
-            "cfg_scale":    cfg_scale,
-            "bos_token_id": 151643,
-            "eos_token_id": _vv_proc.tokenizer.eos_token_id,
-            "pad_token_id": _vv_proc.tokenizer.eos_token_id,
-        }
+        if _vv_arch == "streaming":
+            return _generate_streaming(text, voice, cfg_scale, device)
+        else:
+            return _generate_standard(text, voice_ref, cfg_scale, device)
 
-        with torch.no_grad():
-            output = _vv_model.generate(**inputs, **generation_kwargs)
 
-        # speech_outputs is a list of tensors
+def _generate_streaming(text: str, voice: str, cfg_scale: float, device) -> tuple[bytes, int]:
+    """Generate speech using the streaming Realtime-0.5B model."""
+    import torch
+    import copy
+
+    # Load cached voice prompt
+    voices = _list_voices()
+    if voice not in voices:
+        # Default fallback
+        voice = next(iter(voices)) if voices else None
+        if voice is None:
+            raise RuntimeError("No voice .pt files found. Install voices to voices/streaming_model/")
+
+    voice_path = voices[voice]
+    log.info(f"Using voice: {voice} from {voice_path}")
+    all_prefilled_outputs = torch.load(voice_path, map_location=device, weights_only=False)
+
+    # Prepare text — streaming processor expects plain text (one line per speaker)
+    # Wrap with Speaker 0: prefix for single-speaker usage
+    if not text.strip().lower().startswith("speaker"):
+        script_text = f"Speaker 0: {text}"
+    else:
+        script_text = text
+
+    inputs = _vv_proc.process_input_with_cached_prompt(
+        text=script_text,
+        cached_prompt=all_prefilled_outputs,
+        padding=True,
+        return_tensors="pt",
+        return_attention_mask=True,
+    )
+
+    # Move tensors to device
+    for k, v in inputs.items():
+        if torch.is_tensor(v):
+            inputs[k] = v.to(device)
+
+    generation_kwargs = {
+        "tokenizer":    _vv_proc.tokenizer,
+        "cfg_scale":    cfg_scale,
+        "generation_config": {"do_sample": False},
+        "all_prefilled_outputs": copy.deepcopy(all_prefilled_outputs),
+        "max_new_tokens": None,
+        "verbose": False,
+    }
+
+    with torch.no_grad():
+        output = _vv_model.generate(**inputs, **generation_kwargs)
+
+    # speech_outputs is a list of tensors
+    if hasattr(output, 'speech_outputs') and output.speech_outputs:
         audio_tensor = torch.cat(output.speech_outputs, dim=-1)
-        audio_np = audio_tensor.squeeze().cpu().float().numpy()
+    else:
+        raise RuntimeError("VibeVoice generate returned no speech outputs")
 
-        sample_rate = 24000
-        wav_bytes = _write_wav_bytes(audio_np, sample_rate)
-        return wav_bytes, sample_rate
+    audio_np = audio_tensor.squeeze().cpu().float().numpy()
+    sample_rate = 24000
+    wav_bytes = _write_wav_bytes(audio_np, sample_rate)
+    return wav_bytes, sample_rate
+
+
+def _generate_standard(text: str, voice_ref: bytes | None, cfg_scale: float, device) -> tuple[bytes, int]:
+    """Generate speech using the standard (non-streaming) model."""
+    import torch
+    import numpy as np
+
+    # Prepare voice reference (may be None for zero-shot)
+    voice_np = None
+    if voice_ref:
+        try:
+            import soundfile as sf
+            buf = io.BytesIO(voice_ref)
+            audio, sr = sf.read(buf, dtype="float32")
+            if audio.ndim > 1:
+                audio = audio.mean(axis=1)
+            if sr != 24000:
+                from scipy.signal import resample_poly
+                from math import gcd
+                g = gcd(24000, sr)
+                audio = resample_poly(audio, 24000 // g, sr // g).astype(np.float32)
+            rms = np.sqrt(np.mean(audio ** 2))
+            if rms > 1e-6:
+                audio = audio * (10 ** (-25 / 20) / rms)
+            voice_np = audio
+        except Exception as e:
+            log.warning(f"Failed to process voice reference: {e}")
+
+    if not text.strip().lower().startswith("speaker"):
+        script_text = f"Speaker 0: {text}"
+    else:
+        script_text = text
+
+    inputs = _vv_proc(
+        [script_text],
+        voice_samples=[[voice_np]] if voice_np is not None else [None],
+        return_tensors="pt",
+        return_attention_mask=True,
+    )
+    inputs = {k: v.to(device) if hasattr(v, "to") else v for k, v in inputs.items()}
+
+    generation_kwargs = {
+        "tokenizer":    _vv_proc.tokenizer,
+        "cfg_scale":    cfg_scale,
+        "bos_token_id": 151643,
+        "eos_token_id": _vv_proc.tokenizer.eos_token_id,
+        "pad_token_id": _vv_proc.tokenizer.eos_token_id,
+    }
+
+    with torch.no_grad():
+        output = _vv_model.generate(**inputs, **generation_kwargs)
+
+    audio_tensor = torch.cat(output.speech_outputs, dim=-1)
+    audio_np = audio_tensor.squeeze().cpu().float().numpy()
+    sample_rate = 24000
+    wav_bytes = _write_wav_bytes(audio_np, sample_rate)
+    return wav_bytes, sample_rate
 
 
 # ── WAV encoder ────────────────────────────────────────────────────────────────
@@ -440,9 +554,13 @@ async def vibevoice_voices(request):
                 "speakers":    1,
                 "local":       True,
             })
+    # List available voice .pt files for the streaming model
+    voices_list = sorted(_list_voices().keys())
+
     return web.json_response({
         "models":         models_info,
         "current_model":  _vv_name,
+        "voices":         voices_list,
         "rvc_models":     _get_rvc_models(),
     })
 
