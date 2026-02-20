@@ -487,14 +487,14 @@ function createChatWidget(node) {
     vvCfgInput.min = "0.5";
     vvCfgInput.max = "20";
     vvCfgInput.step = "0.5";
-    vvCfgInput.value = localStorage.getItem(LS_VVCFG) || "3.0";
+    vvCfgInput.value = localStorage.getItem(LS_VVCFG) || "1.5";
     vvCfgInput.title = "Classifier-free guidance (higher = more adherence to text)";
     vvCfgRow.appendChild(vvCfgLbl);
     vvCfgRow.appendChild(vvCfgInput);
     vvModal.appendChild(vvCfgRow);
     const vvCfgHint = document.createElement("div");
     vvCfgHint.className = "llm-vv-modal-hint";
-    vvCfgHint.textContent = "3.0 = default. Higher = more text-faithful, lower = more natural";
+    vvCfgHint.textContent = "1.5 = default. Higher = more text-faithful, lower = more natural";
     vvModal.appendChild(vvCfgHint);
 
     // Inference steps
@@ -559,7 +559,7 @@ function createChatWidget(node) {
         localStorage.setItem(LS_VVVOICE, vvVoiceSelect.value);
         // clamp cfg
         let cfg = parseFloat(vvCfgInput.value);
-        if (isNaN(cfg)) cfg = 3.0;
+        if (isNaN(cfg)) cfg = 1.5;
         cfg = Math.max(0.5, Math.min(20, cfg));
         vvCfgInput.value = cfg;
         localStorage.setItem(LS_VVCFG, String(cfg));
@@ -968,7 +968,7 @@ function createChatWidget(node) {
                 text:             text.trim(),
                 model:            vvModel,
                 voice:            vvVoiceSelect.value || "en-Carter_man",
-                cfg_scale:        parseFloat(localStorage.getItem(LS_VVCFG) || "3.0"),
+                cfg_scale:        parseFloat(localStorage.getItem(LS_VVCFG) || "1.5"),
                 seed:             parseInt(localStorage.getItem(LS_VVSEED) || "42", 10),
                 inference_steps:  parseInt(localStorage.getItem(LS_VVSTEPS) || "10", 10),
             };

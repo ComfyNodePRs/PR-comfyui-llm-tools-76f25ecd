@@ -138,6 +138,24 @@ def _find_local_model(model_name: str) -> str | None:
         if candidate.is_dir() and (candidate / "config.json").exists():
             return str(candidate)
 
+    # Also check inside our HuggingFace cache_dir for the HF cache structure
+    # HF stores as: cache_dir/models--org--name/snapshots/<hash>/
+    try:
+        cache_dir = _get_cache_dir()
+        info = VIBEVOICE_MODELS.get(model_name, {})
+        repo = info.get("repo", "")
+        if repo:
+            hf_dir_name = "models--" + repo.replace("/", "--")
+            snapshots_dir = cache_dir / hf_dir_name / "snapshots"
+            if snapshots_dir.is_dir():
+                # Pick the latest snapshot (most recently modified)
+                snaps = sorted(snapshots_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+                for snap in snaps:
+                    if snap.is_dir() and (snap / "config.json").exists():
+                        return str(snap)
+    except Exception:
+        pass
+
     return None
 
 
@@ -168,6 +186,27 @@ def _resolve_model_path(model_name: str) -> str:
         return info["repo"]
     # Treat as a raw HF repo ID
     return model_name
+
+
+def _is_repo_cached(repo_id: str, cache_dir: str) -> bool:
+    """Check if a HuggingFace repo is already downloaded in our cache directory.
+
+    Looks for the HF hub cache structure:
+        cache_dir/models--org--name/snapshots/<hash>/config.json
+    OR for the Qwen tokenizer:
+        cache_dir/models--org--name/snapshots/<hash>/tokenizer.json
+    """
+    hf_dir_name = "models--" + repo_id.replace("/", "--")
+    snapshots_dir = Path(cache_dir) / hf_dir_name / "snapshots"
+    if not snapshots_dir.is_dir():
+        return False
+    for snap in snapshots_dir.iterdir():
+        if snap.is_dir() and (
+            (snap / "config.json").exists() or
+            (snap / "tokenizer.json").exists()
+        ):
+            return True
+    return False
 
 
 # ── Compatibility patches for newer transformers versions ──────────────────────
@@ -290,11 +329,27 @@ def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
 
     cache_dir = str(_get_cache_dir())
 
+    # ── Determine if we can skip network calls ─────────────────────────
+    # If the model repo is already cached locally, use local_files_only=True
+    # to avoid HuggingFace doing HTTP HEAD requests on every restart.
+    repo_id = model_info.get("repo", "")
+    is_local_path = os.path.isdir(model_path)  # True if _find_local_model found it
+    model_cached = is_local_path or (repo_id and _is_repo_cached(repo_id, cache_dir))
+    # Also check if the Qwen tokenizer is cached (needed by the processor)
+    qwen_cached = _is_repo_cached("Qwen/Qwen2.5-0.5B", cache_dir)
+
+    if model_cached:
+        log.info("Model cache found — loading locally (no network)")
+    else:
+        log.info("Model not cached — will download from HuggingFace")
+
     model_kwargs = {
         "trust_remote_code": True,
         dtype_kwarg: dtype,
         "cache_dir": cache_dir,
     }
+    if model_cached and not is_local_path:
+        model_kwargs["local_files_only"] = True
 
     try:
         _vv_model = ModelClass.from_pretrained(
@@ -309,25 +364,35 @@ def _load_model(model_name: str = "vibevoice-realtime-0.5B"):
     _vv_model.eval()
 
     # Load processor — streaming uses VibeVoiceStreamingProcessor
+    proc_kwargs = {
+        "trust_remote_code": True,
+        "cache_dir": cache_dir,
+    }
+    if qwen_cached:
+        proc_kwargs["local_files_only"] = True
+
     if arch == "streaming":
         from vibevoice.processor.vibevoice_streaming_processor import VibeVoiceStreamingProcessor
         try:
             _vv_proc = VibeVoiceStreamingProcessor.from_pretrained(
-                model_path, trust_remote_code=True, cache_dir=cache_dir)
+                model_path, **proc_kwargs)
         except Exception:
+            # Fallback: try repo ID without local_files_only (will download)
+            fallback_kwargs = {k: v for k, v in proc_kwargs.items() if k != "local_files_only"}
             _vv_proc = VibeVoiceStreamingProcessor.from_pretrained(
                 VIBEVOICE_MODELS.get(model_name, {}).get("repo", model_path),
-                trust_remote_code=True, cache_dir=cache_dir,
+                **fallback_kwargs,
             )
     else:
         from vibevoice.processor.vibevoice_processor import VibeVoiceProcessor
         try:
             _vv_proc = VibeVoiceProcessor.from_pretrained(
-                model_path, trust_remote_code=True, cache_dir=cache_dir)
+                model_path, **proc_kwargs)
         except Exception:
+            fallback_kwargs = {k: v for k, v in proc_kwargs.items() if k != "local_files_only"}
             _vv_proc = VibeVoiceProcessor.from_pretrained(
                 VIBEVOICE_MODELS.get(model_name, {}).get("repo", model_path),
-                trust_remote_code=True, cache_dir=cache_dir,
+                **fallback_kwargs,
             )
 
     _vv_name = model_name
@@ -370,7 +435,7 @@ def generate_speech(text: str,
                     model_name: str = "vibevoice-realtime-0.5B",
                     voice: str = "en-Carter_man",
                     voice_ref: bytes | None = None,
-                    cfg_scale: float = 3.0,
+                    cfg_scale: float = 1.5,
                     seed: int = 42,
                     inference_steps: int = 10) -> tuple[bytes, int]:
     """
@@ -673,9 +738,9 @@ async def vibevoice_speak(request):
     Request JSON:
       text:             string   (required)
       model:            string   (default "vibevoice-realtime-0.5B")
-      cfg_scale:        float    (default 1.3)
+      cfg_scale:        float    (default 1.5)
       seed:             int      (default 42)
-      inference_steps:  int      (default 20)
+      inference_steps:  int      (default 10)
       rvc_model:        string   (optional — RVC post-processing)
       rvc_pitch:        int      (optional — semitone shift, default 0)
 
@@ -708,7 +773,7 @@ async def vibevoice_speak(request):
 
     model_name      = data.get("model", "vibevoice-realtime-0.5B")
     voice_name      = data.get("voice", "en-Carter_man")
-    cfg_scale       = float(data.get("cfg_scale", 3.0))
+    cfg_scale       = float(data.get("cfg_scale", 1.5))
     seed            = int(data.get("seed", 42))
     inference_steps = int(data.get("inference_steps", 10))
     rvc_model       = data.get("rvc_model", "").strip()
