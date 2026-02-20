@@ -615,8 +615,49 @@ def _generate_streaming(text: str, voice: str, cfg_scale: float, device) -> tupl
     return wav_bytes, sample_rate
 
 
+def _create_synthetic_voice_sample(speaker_idx: int = 0) -> "np.ndarray":
+    """Create a synthetic voice sample for when no real voice reference is provided.
+
+    The 1.5B/7B models *require* speech_tensors — they crash on None.
+    This generates a short voice-like waveform (matching TTS-Audio-Suite's
+    approach) so the model has something to condition on.
+    """
+    import numpy as np
+
+    sample_rate = 24000
+    duration = 1.0
+    samples = int(sample_rate * duration)
+    t = np.linspace(0, duration, samples, False)
+
+    base_frequencies = [120, 180, 140, 200]
+    base_freq = base_frequencies[speaker_idx % len(base_frequencies)]
+    formant1 = 800 + speaker_idx * 100
+    formant2 = 1200 + speaker_idx * 150
+
+    voice_sample = (
+        0.6  * np.sin(2 * np.pi * base_freq * t) +
+        0.25 * np.sin(2 * np.pi * base_freq * 2 * t) +
+        0.15 * np.sin(2 * np.pi * base_freq * 3 * t) +
+        0.1  * np.sin(2 * np.pi * formant1 * t) * np.exp(-t * 2) +
+        0.05 * np.sin(2 * np.pi * formant2 * t) * np.exp(-t * 3) +
+        0.02 * np.random.normal(0, 1, len(t))
+    )
+
+    vibrato_freq = 4 + speaker_idx * 0.3
+    envelope = np.exp(-t * 0.3) * (1 + 0.1 * np.sin(2 * np.pi * vibrato_freq * t))
+    voice_sample *= envelope * 0.08
+    return voice_sample.astype(np.float32)
+
+
 def _generate_standard(text: str, voice_ref: bytes | None, cfg_scale: float, device) -> tuple[bytes, int]:
-    """Generate speech using the standard (non-streaming) 1.5B/7B model."""
+    """Generate speech using the standard (non-streaming) 1.5B/7B model.
+
+    Follows TTS-Audio-Suite's proven pattern:
+      - Always provides a voice sample (synthetic fallback if none given)
+      - Sets bos_token_id on generation_config
+      - Passes do_sample=False for deterministic output
+      - Validates inputs before sending to GPU
+    """
     import torch
     import numpy as np
 
@@ -624,8 +665,13 @@ def _generate_standard(text: str, voice_ref: bytes | None, cfg_scale: float, dev
     if hasattr(_vv_model, 'generation_config'):
         if not hasattr(_vv_model.generation_config, 'bos_token_id') or _vv_model.generation_config.bos_token_id is None:
             _vv_model.generation_config.bos_token_id = 151643
+    if hasattr(_vv_model, 'config'):
+        if not hasattr(_vv_model.config, 'bos_token_id') or _vv_model.config.bos_token_id is None:
+            _vv_model.config.bos_token_id = 151643
 
-    # Prepare voice reference (may be None for zero-shot)
+    # ── Prepare voice sample ──────────────────────────────────────────
+    # The 1.5B/7B model REQUIRES speech_tensors (crashes on None).
+    # If no voice reference bytes are provided, use a synthetic sample.
     voice_np = None
     if voice_ref:
         try:
@@ -639,29 +685,49 @@ def _generate_standard(text: str, voice_ref: bytes | None, cfg_scale: float, dev
                 from math import gcd
                 g = gcd(24000, sr)
                 audio = resample_poly(audio, 24000 // g, sr // g).astype(np.float32)
+            # Normalize to -25 dB FS (matching TTS-Audio-Suite / official demo)
             rms = np.sqrt(np.mean(audio ** 2))
             if rms > 1e-6:
                 audio = audio * (10 ** (-25 / 20) / rms)
-            voice_np = audio
+            max_val = np.abs(audio).max()
+            if max_val > 1.0:
+                audio = audio / (max_val + 1e-6)
+            voice_np = audio.astype(np.float32)
         except Exception as e:
             log.warning(f"Failed to process voice reference: {e}")
 
+    # Fallback: synthetic voice sample so speech_tensors is never None
+    if voice_np is None:
+        voice_np = _create_synthetic_voice_sample(0)
+
+    # ── Format text ───────────────────────────────────────────────────
     if not text.strip().lower().startswith("speaker"):
         script_text = f"Speaker 0: {text}"
     else:
         script_text = text
 
+    # ── Run processor (always with a voice sample) ────────────────────
     inputs = _vv_proc(
         [script_text],
-        voice_samples=[[voice_np]] if voice_np is not None else [None],
+        voice_samples=[[voice_np]],
         return_tensors="pt",
         return_attention_mask=True,
     )
+
+    # Validate inputs (TTS-Audio-Suite pattern)
+    for key, value in inputs.items():
+        if isinstance(value, torch.Tensor):
+            if torch.any(torch.isnan(value)) or torch.any(torch.isinf(value)):
+                raise ValueError(f"Invalid NaN/Inf values in input tensor: {key}")
+
+    # Move to device
     inputs = {k: v.to(device) if hasattr(v, "to") else v for k, v in inputs.items()}
 
+    # ── Generate ──────────────────────────────────────────────────────
     generation_kwargs = {
         "tokenizer":    _vv_proc.tokenizer,
         "cfg_scale":    cfg_scale,
+        "do_sample":    False,
         "bos_token_id": 151643,
         "eos_token_id": _vv_proc.tokenizer.eos_token_id,
         "pad_token_id": _vv_proc.tokenizer.eos_token_id,
