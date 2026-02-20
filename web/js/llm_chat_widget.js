@@ -12,6 +12,7 @@ const CSS = `
     flex-direction: column;
     width: 100%;
     height: 100%;
+    position: relative;
     font-family: system-ui, -apple-system, sans-serif;
     font-size: 13px;
     color: #ddd;
@@ -215,6 +216,104 @@ const CSS = `
 }
 .llm-chat-toolbar input[type="number"]:hover { background: #3a3a55; color: #ddd; }
 .llm-chat-toolbar input[type="number"]:focus { border-color: #5588cc; }
+
+/* ── VibeVoice settings modal ────────────────────────────────────────── */
+.llm-vv-settings-btn {
+    background: #2a3a4e !important;
+    border-color: #556 !important;
+    font-size: 11px;
+}
+.llm-vv-settings-btn:hover { background: #3a4a5e !important; color: #8cf !important; }
+
+.llm-vv-modal-overlay {
+    position: absolute;
+    inset: 0;
+    background: rgba(0,0,0,0.55);
+    z-index: 100;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.llm-vv-modal {
+    background: #1e1e34;
+    border: 1px solid #555;
+    border-radius: 10px;
+    padding: 16px 20px;
+    min-width: 280px;
+    max-width: 340px;
+    box-shadow: 0 8px 32px rgba(0,0,0,0.5);
+}
+.llm-vv-modal h3 {
+    margin: 0 0 12px 0;
+    font-size: 14px;
+    color: #aad;
+    font-weight: 600;
+    border-bottom: 1px solid #333;
+    padding-bottom: 8px;
+}
+.llm-vv-modal-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 10px;
+    gap: 8px;
+}
+.llm-vv-modal-row label {
+    color: #999;
+    font-size: 11px;
+    min-width: 80px;
+    flex-shrink: 0;
+}
+.llm-vv-modal-row select,
+.llm-vv-modal-row input[type="number"] {
+    flex: 1;
+    background: #2a2a3e;
+    color: #ccc;
+    border: 1px solid #444;
+    border-radius: 4px;
+    padding: 4px 6px;
+    font-size: 12px;
+    outline: none;
+    min-width: 0;
+}
+.llm-vv-modal-row select { max-width: 170px; }
+.llm-vv-modal-row input[type="number"] { width: 70px; text-align: center; }
+.llm-vv-modal-row select:focus,
+.llm-vv-modal-row input:focus { border-color: #5588cc; }
+.llm-vv-modal-row select:hover,
+.llm-vv-modal-row input:hover { background: #333350; }
+
+.llm-vv-modal-hint {
+    font-size: 9px;
+    color: #666;
+    margin-top: -6px;
+    margin-bottom: 8px;
+    padding-left: 88px;
+}
+.llm-vv-modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 14px;
+    padding-top: 10px;
+    border-top: 1px solid #333;
+}
+.llm-vv-modal-actions button {
+    background: #2a2a3e;
+    color: #aaa;
+    border: 1px solid #444;
+    border-radius: 4px;
+    padding: 5px 14px;
+    font-size: 11px;
+    cursor: pointer;
+}
+.llm-vv-modal-actions button:hover { background: #3a3a55; color: #ddd; }
+.llm-vv-modal-actions button.primary {
+    background: #2d5aa0;
+    color: #fff;
+    border-color: #3a6dbb;
+}
+.llm-vv-modal-actions button.primary:hover { background: #3a6dbb; }
 `;
 
 // inject CSS once
@@ -291,6 +390,10 @@ function createChatWidget(node) {
     const LS_PITCH   = "llm_chat_rvc_pitch";
     const LS_ENGINE  = "llm_chat_tts_engine";   // "kokoro" | "vibevoice"
     const LS_VVMODEL = "llm_chat_vv_model";     // VibeVoice model name
+    const LS_VVVOICE = "llm_chat_vv_voice";     // VibeVoice voice .pt
+    const LS_VVCFG   = "llm_chat_vv_cfg";       // cfg_scale
+    const LS_VVSEED  = "llm_chat_vv_seed";      // seed
+    const LS_VVSTEPS = "llm_chat_vv_steps";     // inference_steps
 
     // TTS controls (hidden until detected)
     const ttsLabel = document.createElement("span");
@@ -341,6 +444,145 @@ function createChatWidget(node) {
     const savedVvModel = localStorage.getItem(LS_VVMODEL) || "vibevoice-realtime-0.5B";
     vvModelSelect.addEventListener("change", () => {
         localStorage.setItem(LS_VVMODEL, vvModelSelect.value);
+    });
+
+    // ── VibeVoice settings button + modal ──────────────────────────────
+    const vvSettingsBtn = document.createElement("button");
+    vvSettingsBtn.className = "llm-vv-settings-btn";
+    vvSettingsBtn.textContent = "\u2699 VV";
+    vvSettingsBtn.title = "VibeVoice settings";
+    vvSettingsBtn.style.display = "none";
+
+    // -- modal elements (created once, toggled) --
+    const vvModalOverlay = document.createElement("div");
+    vvModalOverlay.className = "llm-vv-modal-overlay";
+    vvModalOverlay.style.display = "none";
+
+    const vvModal = document.createElement("div");
+    vvModal.className = "llm-vv-modal";
+
+    const vvTitle = document.createElement("h3");
+    vvTitle.textContent = "VibeVoice Settings";
+    vvModal.appendChild(vvTitle);
+
+    // Voice selector
+    const vvVoiceRow = document.createElement("div");
+    vvVoiceRow.className = "llm-vv-modal-row";
+    const vvVoiceLbl = document.createElement("label");
+    vvVoiceLbl.textContent = "Voice";
+    const vvVoiceSelect = document.createElement("select");
+    vvVoiceSelect.title = "Voice prompt (.pt file)";
+    // Will be populated during server probe
+    vvVoiceRow.appendChild(vvVoiceLbl);
+    vvVoiceRow.appendChild(vvVoiceSelect);
+    vvModal.appendChild(vvVoiceRow);
+
+    // CFG scale
+    const vvCfgRow = document.createElement("div");
+    vvCfgRow.className = "llm-vv-modal-row";
+    const vvCfgLbl = document.createElement("label");
+    vvCfgLbl.textContent = "CFG Scale";
+    const vvCfgInput = document.createElement("input");
+    vvCfgInput.type = "number";
+    vvCfgInput.min = "0.5";
+    vvCfgInput.max = "20";
+    vvCfgInput.step = "0.5";
+    vvCfgInput.value = localStorage.getItem(LS_VVCFG) || "3.0";
+    vvCfgInput.title = "Classifier-free guidance (higher = more adherence to text)";
+    vvCfgRow.appendChild(vvCfgLbl);
+    vvCfgRow.appendChild(vvCfgInput);
+    vvModal.appendChild(vvCfgRow);
+    const vvCfgHint = document.createElement("div");
+    vvCfgHint.className = "llm-vv-modal-hint";
+    vvCfgHint.textContent = "3.0 = default. Higher = more text-faithful, lower = more natural";
+    vvModal.appendChild(vvCfgHint);
+
+    // Inference steps
+    const vvStepsRow = document.createElement("div");
+    vvStepsRow.className = "llm-vv-modal-row";
+    const vvStepsLbl = document.createElement("label");
+    vvStepsLbl.textContent = "Steps";
+    const vvStepsInput = document.createElement("input");
+    vvStepsInput.type = "number";
+    vvStepsInput.min = "1";
+    vvStepsInput.max = "50";
+    vvStepsInput.step = "1";
+    vvStepsInput.value = localStorage.getItem(LS_VVSTEPS) || "10";
+    vvStepsInput.title = "Diffusion steps per speech token (more = better quality, slower)";
+    vvStepsRow.appendChild(vvStepsLbl);
+    vvStepsRow.appendChild(vvStepsInput);
+    vvModal.appendChild(vvStepsRow);
+    const vvStepsHint = document.createElement("div");
+    vvStepsHint.className = "llm-vv-modal-hint";
+    vvStepsHint.textContent = "5 = fast draft, 10 = balanced, 20 = high quality";
+    vvModal.appendChild(vvStepsHint);
+
+    // Seed
+    const vvSeedRow = document.createElement("div");
+    vvSeedRow.className = "llm-vv-modal-row";
+    const vvSeedLbl = document.createElement("label");
+    vvSeedLbl.textContent = "Seed";
+    const vvSeedInput = document.createElement("input");
+    vvSeedInput.type = "number";
+    vvSeedInput.min = "0";
+    vvSeedInput.max = "999999";
+    vvSeedInput.step = "1";
+    vvSeedInput.value = localStorage.getItem(LS_VVSEED) || "42";
+    vvSeedInput.title = "Random seed for reproducibility (same seed = same output)";
+    vvSeedRow.appendChild(vvSeedLbl);
+    vvSeedRow.appendChild(vvSeedInput);
+    vvModal.appendChild(vvSeedRow);
+
+    // Actions
+    const vvActions = document.createElement("div");
+    vvActions.className = "llm-vv-modal-actions";
+    const vvCloseBtn = document.createElement("button");
+    vvCloseBtn.textContent = "Close";
+    const vvSaveBtn = document.createElement("button");
+    vvSaveBtn.textContent = "Save";
+    vvSaveBtn.className = "primary";
+    vvActions.appendChild(vvCloseBtn);
+    vvActions.appendChild(vvSaveBtn);
+    vvModal.appendChild(vvActions);
+
+    vvModalOverlay.appendChild(vvModal);
+
+    // Prevent ComfyUI graph events inside modal
+    for (const ev of ["keydown", "keyup", "keypress", "mousedown", "mouseup", "click"]) {
+        vvModal.addEventListener(ev, (e) => e.stopPropagation());
+    }
+
+    function _showVVModal() { vvModalOverlay.style.display = "flex"; }
+    function _hideVVModal() { vvModalOverlay.style.display = "none"; }
+
+    function _saveVVSettings() {
+        localStorage.setItem(LS_VVVOICE, vvVoiceSelect.value);
+        // clamp cfg
+        let cfg = parseFloat(vvCfgInput.value);
+        if (isNaN(cfg)) cfg = 3.0;
+        cfg = Math.max(0.5, Math.min(20, cfg));
+        vvCfgInput.value = cfg;
+        localStorage.setItem(LS_VVCFG, String(cfg));
+        // clamp steps
+        let steps = parseInt(vvStepsInput.value, 10);
+        if (isNaN(steps)) steps = 10;
+        steps = Math.max(1, Math.min(50, steps));
+        vvStepsInput.value = steps;
+        localStorage.setItem(LS_VVSTEPS, String(steps));
+        // clamp seed
+        let seed = parseInt(vvSeedInput.value, 10);
+        if (isNaN(seed)) seed = 42;
+        seed = Math.max(0, Math.min(999999, seed));
+        vvSeedInput.value = seed;
+        localStorage.setItem(LS_VVSEED, String(seed));
+        _hideVVModal();
+    }
+
+    vvSettingsBtn.addEventListener("click", _showVVModal);
+    vvCloseBtn.addEventListener("click", _hideVVModal);
+    vvSaveBtn.addEventListener("click", _saveVVSettings);
+    vvModalOverlay.addEventListener("click", (e) => {
+        if (e.target === vvModalOverlay) _hideVVModal();
     });
 
     // ── Base voice selector (Kokoro voices) ─────────────────────────────
@@ -456,6 +698,7 @@ function createChatWidget(node) {
     toolbar.appendChild(engineSelect);
     toolbar.appendChild(voiceSelect);      // Kokoro voice (shown when engine=kokoro)
     toolbar.appendChild(vvModelSelect);   // VibeVoice model (shown when engine=vibevoice)
+    toolbar.appendChild(vvSettingsBtn);    // VibeVoice settings gear (shown when engine=vibevoice)
     toolbar.appendChild(rvcLabel);
     toolbar.appendChild(rvcSelect);
     toolbar.appendChild(speedLabel);
@@ -466,12 +709,14 @@ function createChatWidget(node) {
     root.appendChild(msgArea);
     root.appendChild(inputArea);
     root.appendChild(toolbar);
+    root.appendChild(vvModalOverlay);  // modal overlay lives inside the widget root
 
     // ── Helper: show/hide Kokoro vs VibeVoice controls based on engine ────
     function _applyEngineVisibility() {
         const isVV = engineSelect.value === "vibevoice";
-        voiceSelect.style.display   = (!isVV && kokoroAvailable)    ? "" : "none";
-        vvModelSelect.style.display = (isVV  && vibevoiceAvailable) ? "" : "none";
+        voiceSelect.style.display    = (!isVV && kokoroAvailable)    ? "" : "none";
+        vvModelSelect.style.display  = (isVV  && vibevoiceAvailable) ? "" : "none";
+        vvSettingsBtn.style.display  = (isVV  && vibevoiceAvailable) ? "" : "none";
     }
 
     // ── Shared setup once at least one TTS engine is available ───────────
@@ -569,6 +814,21 @@ function createChatWidget(node) {
         if (allVvValues.includes(savedVvModel)) vvModelSelect.value = savedVvModel;
         else if (allVvValues.length > 0) vvModelSelect.value = allVvValues[0];
 
+        // Populate voice dropdown in settings modal
+        const voices = data.voices || [];
+        const savedVvVoice = localStorage.getItem(LS_VVVOICE) || "en-Carter_man";
+        vvVoiceSelect.innerHTML = "";  // clear any previous
+        for (const v of voices) {
+            const opt = document.createElement("option");
+            opt.value = v;
+            opt.textContent = v;
+            vvVoiceSelect.appendChild(opt);
+        }
+        // Restore saved voice or pick the first available
+        const allVvVoices = voices;
+        if (allVvVoices.includes(savedVvVoice)) vvVoiceSelect.value = savedVvVoice;
+        else if (allVvVoices.length > 0) vvVoiceSelect.value = allVvVoices[0];
+
         // If no Kokoro but VibeVoice present, default to VibeVoice
         if (!kokoroAvailable && engineSelect.value === "kokoro") {
             engineSelect.value = "vibevoice";
@@ -578,7 +838,7 @@ function createChatWidget(node) {
         _populateRvcModels(data.rvc_models || []);
         _applyEngineVisibility();
 
-        console.log(`[LLM-Chat] VibeVoice TTS detected (${models.length} model(s))`);
+        console.log(`[LLM-Chat] VibeVoice TTS detected (${models.length} model(s), ${voices.length} voice(s))`);
     }).catch(() => {
         console.log("[LLM-Chat] VibeVoice TTS not available (endpoint not found)");
     });
@@ -705,11 +965,12 @@ function createChatWidget(node) {
         if (engine === "vibevoice") {
             endpoint = "/vibevoice_tts/speak";
             body = {
-                text:  text.trim(),
-                model: vvModel,
-                speed: speed,   // passed through for informational purposes; VibeVoice
-                                // does not have a native speed param, but we keep it
-                                // in the body so the server can log it.
+                text:             text.trim(),
+                model:            vvModel,
+                voice:            vvVoiceSelect.value || "en-Carter_man",
+                cfg_scale:        parseFloat(localStorage.getItem(LS_VVCFG) || "3.0"),
+                seed:             parseInt(localStorage.getItem(LS_VVSEED) || "42", 10),
+                inference_steps:  parseInt(localStorage.getItem(LS_VVSTEPS) || "10", 10),
             };
         } else {
             endpoint = "/kokoro_tts/speak";

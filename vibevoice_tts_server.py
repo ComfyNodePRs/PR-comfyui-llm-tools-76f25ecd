@@ -372,7 +372,7 @@ def generate_speech(text: str,
                     voice_ref: bytes | None = None,
                     cfg_scale: float = 3.0,
                     seed: int = 42,
-                    inference_steps: int = 20) -> tuple[bytes, int]:
+                    inference_steps: int = 10) -> tuple[bytes, int]:
     """
     Generate speech for `text` using VibeVoice.
 
@@ -524,7 +524,8 @@ def _generate_streaming(text: str, voice: str, cfg_scale: float, device) -> tupl
         "generation_config": {"do_sample": False},
         "all_prefilled_outputs": copy.deepcopy(all_prefilled_outputs),
         "max_new_tokens": 2048,
-        "verbose": True,
+        "verbose": False,
+        "show_progress_bar": False,
     }
 
     with torch.no_grad():
@@ -709,7 +710,7 @@ async def vibevoice_speak(request):
     voice_name      = data.get("voice", "en-Carter_man")
     cfg_scale       = float(data.get("cfg_scale", 3.0))
     seed            = int(data.get("seed", 42))
-    inference_steps = int(data.get("inference_steps", 20))
+    inference_steps = int(data.get("inference_steps", 10))
     rvc_model       = data.get("rvc_model", "").strip()
     rvc_pitch       = int(data.get("rvc_pitch", 0))
 
